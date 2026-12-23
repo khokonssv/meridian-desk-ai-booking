@@ -1,0 +1,689 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated team member profile and role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "manager", "staff"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "name", "email", "role", "createdAt", "updatedAt"]
+    },
+    "Lead": {
+      "title": "Lead",
+      "description": "Customer inquiry record captured from the public booking form or staff entry.",
+      "type": "object",
+      "properties": {
+        "leadId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 2500
+        },
+        "preferredDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "preferredTime": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "status": {
+          "type": "string",
+          "enum": ["New", "Contacted", "Qualified", "Appointment Requested", "Booked", "Lost"]
+        },
+        "hubspotSynced": {
+          "type": "boolean"
+        },
+        "acknowledgementEmailSent": {
+          "type": "boolean"
+        },
+        "webhookMode": {
+          "type": "string",
+          "enum": ["production", "test", "manual"]
+        },
+        "webhookStatus": {
+          "type": "string",
+          "enum": ["Success", "Pending", "Failed"]
+        },
+        "followUpOptOut": {
+          "type": "boolean"
+        },
+        "followupConsent": {
+          "type": "boolean"
+        },
+        "followupQueueStatus": {
+          "type": "string",
+          "enum": ["none", "queued", "stopped", "failed", "blocked"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "lastContactedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "leadId",
+        "fullName",
+        "email",
+        "phone",
+        "service",
+        "message",
+        "preferredDate",
+        "preferredTime",
+        "timezone",
+        "source",
+        "status",
+        "hubspotSynced",
+        "acknowledgementEmailSent",
+        "webhookMode",
+        "webhookStatus",
+        "followUpOptOut",
+        "followupConsent",
+        "followupQueueStatus",
+        "notes",
+        "lastContactedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Appointment": {
+      "title": "Appointment",
+      "description": "Customer appointment request and booking status linked to a lead.",
+      "type": "object",
+      "properties": {
+        "appointmentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "leadId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "preferredDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "preferredTime": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "startAt": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "endAt": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "calendarEventId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "calendarEventUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Requested", "Pending Confirmation", "Confirmed", "Rescheduled", "Cancelled"]
+        },
+        "bookingConfirmed": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "appointmentId",
+        "leadId",
+        "fullName",
+        "email",
+        "phone",
+        "service",
+        "preferredDate",
+        "preferredTime",
+        "timezone",
+        "startAt",
+        "endAt",
+        "calendarEventId",
+        "calendarEventUrl",
+        "status",
+        "bookingConfirmed",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "AI customer assistant conversation history and qualification signals.",
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "leadId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "customerEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "messages": {
+          "type": "array",
+          "description": "Bounded list of up to 40 conversation messages."
+        },
+        "intent": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "readyToBook": {
+          "type": "boolean"
+        },
+        "shouldEscalate": {
+          "type": "boolean"
+        },
+        "escalatedReason": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Qualified", "Escalated", "Closed"]
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "sessionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "service": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "preferredDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "preferredTime": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "leadQualified": {
+          "type": "boolean"
+        },
+        "appointmentRequested": {
+          "type": "boolean"
+        },
+        "bookingConfirmed": {
+          "type": "boolean"
+        },
+        "appointmentStatus": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "calendarEventId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "calendarEventUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "nextAction": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "followupConsent": {
+          "type": "boolean"
+        },
+        "followupStatus": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "optedOut": {
+          "type": "boolean"
+        },
+        "replyChannelId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "conversationId",
+        "leadId",
+        "customerName",
+        "customerEmail",
+        "messages",
+        "intent",
+        "readyToBook",
+        "shouldEscalate",
+        "escalatedReason",
+        "status",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Followup": {
+      "title": "Followup",
+      "description": "Scheduled or manual follow-up communication record linked to a lead.",
+      "type": "object",
+      "properties": {
+        "followupId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "leadId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "leadName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "leadEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "stepLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "scheduledAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Scheduled", "Pending", "Sent", "Paused", "Opted Out", "Completed"]
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["Email", "Phone", "Manual Note"]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "optOut": {
+          "type": "boolean"
+        },
+        "sentAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "followupId",
+        "leadId",
+        "leadName",
+        "leadEmail",
+        "stepLabel",
+        "scheduledAt",
+        "status",
+        "channel",
+        "message",
+        "optOut",
+        "sentAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AutomationLog": {
+      "title": "AutomationLog",
+      "description": "n8n webhook execution record and response snapshot.",
+      "type": "object",
+      "properties": {
+        "executionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "leadId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Success", "Pending", "Failed"]
+        },
+        "responseMessage": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "errorDetails": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "payloadSummary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "httpStatus": {
+          "type": "integer"
+        },
+        "endpointType": {
+          "type": "string",
+          "enum": ["production", "test", "unconfigured"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "executionId",
+        "workflowName",
+        "leadId",
+        "status",
+        "responseMessage",
+        "errorDetails",
+        "payloadSummary",
+        "httpStatus",
+        "endpointType",
+        "createdAt"
+      ]
+    },
+    "PublicSettings": {
+      "title": "PublicSettings",
+      "description": "Non-PII business knowledge base shown on the public booking page and sent to Gemini AI.",
+      "type": "object",
+      "properties": {
+        "businessName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "locations": {
+          "type": "array"
+        },
+        "defaultTimezone": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "assistantName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "assistantTone": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "bookingPolicy": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "cancellationPolicy": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "services": {
+          "type": "array"
+        },
+        "businessHours": {
+          "type": "array"
+        },
+        "faqs": {
+          "type": "array"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "businessName",
+        "description",
+        "locations",
+        "defaultTimezone",
+        "assistantName",
+        "assistantTone",
+        "bookingPolicy",
+        "cancellationPolicy",
+        "services",
+        "businessHours",
+        "faqs",
+        "updatedAt"
+      ]
+    },
+    "BusinessSettings": {
+      "title": "BusinessSettings",
+      "description": "Private admin operational settings for n8n, CRM, and notifications.",
+      "type": "object",
+      "properties": {
+        "n8nMode": {
+          "type": "string",
+          "enum": ["test", "production"]
+        },
+        "escalationEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "hubspotStatusNote": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "emailAlerts": {
+          "type": "boolean"
+        },
+        "escalationAlerts": {
+          "type": "boolean"
+        },
+        "dailyDigest": {
+          "type": "boolean"
+        },
+        "followUpSequenceEnabled": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "n8nMode",
+        "escalationEmail",
+        "hubspotStatusNote",
+        "emailAlerts",
+        "escalationAlerts",
+        "dailyDigest",
+        "followUpSequenceEnabled",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Team member profiles and role-based access control."
+    },
+    "/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/Lead" },
+      "description": "All customer leads submitted via website or added manually."
+    },
+    "/appointments/{appointmentId}": {
+      "schema": { "$ref": "#/entities/Appointment" },
+      "description": "Appointment requests and booking lifecycle records."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "AI customer assistant conversations and qualification signals."
+    },
+    "/followups/{followupId}": {
+      "schema": { "$ref": "#/entities/Followup" },
+      "description": "Manual and future scheduled follow-up records."
+    },
+    "/automationLogs/{executionId}": {
+      "schema": { "$ref": "#/entities/AutomationLog" },
+      "description": "n8n webhook execution history and responses."
+    },
+    "/settings/public": {
+      "schema": { "$ref": "#/entities/PublicSettings" },
+      "description": "Publicly readable non-PII business knowledge base for the booking page."
+    },
+    "/settings/business": {
+      "schema": { "$ref": "#/entities/BusinessSettings" },
+      "description": "Private operational settings restricted to authenticated staff and admins."
+    },
+    "/liveReplies/{channelId}": {
+      "schema": {
+        "title": "LiveReply",
+        "description": "Non-PII staff reply channel addressed by an unguessable capability ID.",
+        "type": "object",
+        "properties": {
+          "channelId": { "type": "string", "minLength": 32, "maxLength": 128 },
+          "messages": { "type": "array" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        },
+        "required": ["channelId", "messages", "updatedAt"]
+      },
+      "description": "Real-time staff-to-visitor replies containing no customer PII."
+    }
+  }
+}

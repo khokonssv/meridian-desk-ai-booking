@@ -1,0 +1,706 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+  query,
+} from 'firebase/firestore';
+import {
+  DEFAULT_BUSINESS_SETTINGS,
+  DEFAULT_PUBLIC_SETTINGS,
+} from '../data/defaultConfig';
+import type {
+  AppointmentRecord,
+  AppointmentStatus,
+  AutomationLogRecord,
+  BusinessSettings,
+  ChatMessage,
+  ConversationRecord,
+  FollowupRecord,
+  FollowupStatus,
+  LeadRecord,
+  LeadStatus,
+  LiveReplyMessage,
+  LiveReplyRecord,
+  N8nLeadIntakeResponse,
+  PublicSettings,
+  UserProfile,
+  UserRole,
+} from '../types';
+import { db, handleFirestoreError, OperationType } from './firebase';
+import { generateId, sanitizeString } from './formatters';
+
+export const BOOTSTRAPPED_ADMIN_EMAIL = 'khokonh819@gmail.com';
+
+// ---------- Public Settings (Non-PII Knowledge Base) ----------
+export async function loadPublicSettings(): Promise<PublicSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'public'));
+    if (!snap.exists()) return DEFAULT_PUBLIC_SETTINGS;
+    return snap.data() as PublicSettings;
+  } catch (error) {
+    console.warn('Using default public settings:', error);
+    return DEFAULT_PUBLIC_SETTINGS;
+  }
+}
+
+export async function savePublicSettings(settings: PublicSettings): Promise<void> {
+  const path = 'settings/public';
+  try {
+    await setDoc(doc(db, 'settings', 'public'), {
+      businessName: sanitizeString(settings.businessName, 120) || 'Service Business',
+      description: sanitizeString(settings.description, 1500),
+      locations: settings.locations.map((l) => sanitizeString(l, 120)).filter(Boolean).slice(0, 10),
+      defaultTimezone: sanitizeString(settings.defaultTimezone, 80) || 'America/New_York',
+      assistantName: sanitizeString(settings.assistantName, 80) || 'Assistant',
+      assistantTone: sanitizeString(settings.assistantTone, 80) || 'Professional and helpful',
+      bookingPolicy: sanitizeString(settings.bookingPolicy, 1500),
+      cancellationPolicy: sanitizeString(settings.cancellationPolicy, 1500),
+      services: settings.services.slice(0, 30),
+      businessHours: settings.businessHours.slice(0, 7),
+      faqs: settings.faqs.slice(0, 30),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// ---------- Business Settings (Private Admin Operational Config) ----------
+export async function loadBusinessSettings(): Promise<BusinessSettings> {
+  const path = 'settings/business';
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'business'));
+    if (!snap.exists()) return DEFAULT_BUSINESS_SETTINGS;
+    return snap.data() as BusinessSettings;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveBusinessSettings(settings: BusinessSettings): Promise<void> {
+  const path = 'settings/business';
+  try {
+    await setDoc(doc(db, 'settings', 'business'), {
+      n8nMode: settings.n8nMode === 'production' ? 'production' : 'test',
+      escalationEmail: sanitizeString(settings.escalationEmail, 200),
+      hubspotStatusNote: sanitizeString(settings.hubspotStatusNote, 500),
+      emailAlerts: Boolean(settings.emailAlerts),
+      escalationAlerts: Boolean(settings.escalationAlerts),
+      dailyDigest: Boolean(settings.dailyDigest),
+      followUpSequenceEnabled: Boolean(settings.followUpSequenceEnabled),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// ---------- User Profiles & Team Roles ----------
+export async function ensureUserProfile(user: {
+  uid: string;
+  displayName: string | null;
+  email: string | null;
+}): Promise<UserProfile> {
+  const path = `users/${user.uid}`;
+  try {
+    const ref = doc(db, 'users', user.uid);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      return snap.data() as UserProfile;
+    }
+    const email = (user.email || '').trim();
+    const isAdminEmail = email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL;
+    const newProfile: UserProfile = {
+      uid: user.uid,
+      name: sanitizeString(user.displayName || email.split('@')[0] || 'Team Member', 120),
+      email: sanitizeString(email, 200),
+      role: isAdminEmail ? 'admin' : 'staff',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(ref, newProfile);
+    return newProfile;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function listTeamMembers(): Promise<UserProfile[]> {
+  const path = 'users';
+  try {
+    const q = query(collection(db, path), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as UserProfile);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function updateTeamMemberRole(uid: string, name: string, role: UserRole): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      name: sanitizeString(name, 120),
+      role,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// ---------- Atomic Public Booking Intake Write (Lead + Appointment + Automation Log) ----------
+export async function persistPublicIntakeBatch(input: {
+  leadId: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  service: string;
+  message: string;
+  preferredDate: string;
+  preferredTime: string;
+  timezone: string;
+  startAt: string;
+  endAt: string;
+  source: string;
+  followupConsent: boolean;
+  followupQueueStatus: 'none' | 'queued' | 'stopped' | 'failed' | 'blocked';
+  followUpOptOut: boolean;
+  leadStatus: LeadStatus;
+  calendarEventId: string;
+  calendarEventUrl: string;
+  bookingConfirmed: boolean;
+  webhookResult: N8nLeadIntakeResponse;
+}): Promise<{ appointmentId: string; executionId: string }> {
+  const appointmentId = generateId('appt');
+  const executionId = sanitizeString(input.webhookResult.executionId || generateId('exec'), 128);
+  const webhookStatus = input.webhookResult.ok ? 'Success' : 'Failed';
+  const confirmed = Boolean(input.bookingConfirmed && input.calendarEventId.trim().length > 0);
+
+  const leadData: LeadRecord = {
+    leadId: sanitizeString(input.leadId, 128),
+    fullName: sanitizeString(input.fullName, 120),
+    email: sanitizeString(input.email, 200),
+    phone: sanitizeString(input.phone, 40),
+    service: sanitizeString(input.service, 120),
+    message: sanitizeString(input.message, 2500),
+    preferredDate: sanitizeString(input.preferredDate, 20),
+    preferredTime: sanitizeString(input.preferredTime, 30),
+    timezone: sanitizeString(input.timezone, 80) || 'America/New_York',
+    source: sanitizeString(input.source, 60) || 'website',
+    status: confirmed ? 'Booked' : input.leadStatus,
+    hubspotSynced: Boolean(input.webhookResult.crmSaved),
+    acknowledgementEmailSent: Boolean(input.webhookResult.acknowledgementEmailSent),
+    webhookMode: input.webhookResult.endpointType === 'production' ? 'production' : 'test',
+    webhookStatus,
+    followUpOptOut: Boolean(input.followUpOptOut || confirmed),
+    followupConsent: Boolean(input.followupConsent),
+    followupQueueStatus: confirmed ? 'stopped' : input.followupQueueStatus,
+    notes: '',
+    lastContactedAt: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const appointmentData: AppointmentRecord = {
+    appointmentId,
+    leadId: leadData.leadId,
+    fullName: leadData.fullName,
+    email: leadData.email,
+    phone: leadData.phone,
+    service: leadData.service,
+    preferredDate: leadData.preferredDate,
+    preferredTime: leadData.preferredTime,
+    timezone: leadData.timezone,
+    startAt: sanitizeString(input.startAt, 50),
+    endAt: sanitizeString(input.endAt, 50),
+    calendarEventId: sanitizeString(input.calendarEventId, 200),
+    calendarEventUrl: sanitizeString(input.calendarEventUrl, 600),
+    status: confirmed ? 'Confirmed' : 'Requested',
+    bookingConfirmed: confirmed,
+    notes: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const logData: AutomationLogRecord = {
+    executionId,
+    workflowName: confirmed ? 'AI Booking Intake + Google Calendar Book' : 'AI Booking Lead Intake',
+    leadId: leadData.leadId,
+    status: webhookStatus,
+    responseMessage: sanitizeString(input.webhookResult.message || '', 2000),
+    errorDetails: sanitizeString(input.webhookResult.errorDetails || '', 2000),
+    payloadSummary: sanitizeString(
+      `${leadData.fullName} · ${leadData.service} · ${leadData.preferredDate || 'No date'} ${leadData.preferredTime || ''}`.trim(),
+      2000,
+    ),
+    httpStatus: Math.max(0, Math.min(599, Math.floor(input.webhookResult.httpStatus || 0))),
+    endpointType: input.webhookResult.endpointType === 'production' ? 'production' : 'test',
+    createdAt: serverTimestamp(),
+  };
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'leads', leadData.leadId), leadData);
+    batch.set(doc(db, 'appointments', appointmentId), appointmentData);
+    batch.set(doc(db, 'automationLogs', executionId), logData);
+    await batch.commit();
+    return { appointmentId, executionId };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'leads+appointments+automationLogs');
+  }
+}
+
+// ---------- Leads CRUD ----------
+export async function listLeads(): Promise<LeadRecord[]> {
+  const path = 'leads';
+  try {
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as LeadRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createManualLead(input: Omit<LeadRecord, 'createdAt' | 'updatedAt'>): Promise<void> {
+  const path = `leads/${input.leadId}`;
+  try {
+    await setDoc(doc(db, 'leads', input.leadId), {
+      leadId: sanitizeString(input.leadId, 128),
+      fullName: sanitizeString(input.fullName, 120),
+      email: sanitizeString(input.email, 200),
+      phone: sanitizeString(input.phone, 40),
+      service: sanitizeString(input.service, 120),
+      message: sanitizeString(input.message, 2500),
+      preferredDate: sanitizeString(input.preferredDate, 20),
+      preferredTime: sanitizeString(input.preferredTime, 30),
+      timezone: sanitizeString(input.timezone, 80),
+      source: sanitizeString(input.source, 60),
+      status: input.status,
+      hubspotSynced: Boolean(input.hubspotSynced),
+      acknowledgementEmailSent: Boolean(input.acknowledgementEmailSent),
+      webhookMode: input.webhookMode,
+      webhookStatus: input.webhookStatus,
+      followUpOptOut: Boolean(input.followUpOptOut),
+      followupConsent: Boolean(input.followupConsent),
+      followupQueueStatus: input.followupQueueStatus || 'none',
+      notes: sanitizeString(input.notes, 2000),
+      lastContactedAt: sanitizeString(input.lastContactedAt, 40),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateLead(
+  leadId: string,
+  updates: Partial<{
+    fullName: string;
+    email: string;
+    phone: string;
+    service: string;
+    message: string;
+    preferredDate: string;
+    preferredTime: string;
+    timezone: string;
+    source: string;
+    status: LeadStatus;
+    hubspotSynced: boolean;
+    acknowledgementEmailSent: boolean;
+    webhookMode: 'production' | 'test' | 'manual';
+    webhookStatus: 'Success' | 'Pending' | 'Failed';
+    followUpOptOut: boolean;
+    followupConsent: boolean;
+    followupQueueStatus: 'none' | 'queued' | 'stopped' | 'failed' | 'blocked';
+    notes: string;
+    lastContactedAt: string;
+  }>,
+): Promise<void> {
+  const path = `leads/${leadId}`;
+  try {
+    await updateDoc(doc(db, 'leads', leadId), {
+      ...updates,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteLead(leadId: string): Promise<void> {
+  const path = `leads/${leadId}`;
+  try {
+    await deleteDoc(doc(db, 'leads', leadId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------- Appointments CRUD ----------
+export async function listAppointments(): Promise<AppointmentRecord[]> {
+  const path = 'appointments';
+  try {
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as AppointmentRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function updateAppointment(
+  appointmentId: string,
+  updates: Partial<{
+    preferredDate: string;
+    preferredTime: string;
+    timezone: string;
+    startAt: string;
+    endAt: string;
+    service: string;
+    calendarEventId: string;
+    calendarEventUrl: string;
+    status: AppointmentStatus;
+    bookingConfirmed: boolean;
+    notes: string;
+  }>,
+): Promise<void> {
+  const path = `appointments/${appointmentId}`;
+  try {
+    await updateDoc(doc(db, 'appointments', appointmentId), {
+      ...updates,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteAppointment(appointmentId: string): Promise<void> {
+  const path = `appointments/${appointmentId}`;
+  try {
+    await deleteDoc(doc(db, 'appointments', appointmentId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------- Conversations CRUD ----------
+export async function listConversations(): Promise<ConversationRecord[]> {
+  const path = 'conversations';
+  try {
+    const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as ConversationRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createConversation(input: {
+  conversationId: string;
+  leadId: string;
+  customerName: string;
+  customerEmail: string;
+  messages: ChatMessage[];
+  intent: string;
+  readyToBook: boolean;
+  shouldEscalate: boolean;
+  escalatedReason: string;
+  status: 'Active' | 'Qualified' | 'Escalated' | 'Closed';
+  source: string;
+  sessionId?: string;
+  customerPhone?: string;
+  service?: string;
+  preferredDate?: string;
+  preferredTime?: string;
+  timezone?: string;
+  leadQualified?: boolean;
+  appointmentRequested?: boolean;
+  bookingConfirmed?: boolean;
+  appointmentStatus?: string;
+  calendarEventId?: string;
+  calendarEventUrl?: string;
+  nextAction?: string;
+  followupConsent?: boolean;
+  followupStatus?: string;
+  optedOut?: boolean;
+  replyChannelId?: string;
+}): Promise<void> {
+  const path = `conversations/${input.conversationId}`;
+  try {
+    const cleanEventId = sanitizeString(input.calendarEventId || '', 200);
+    const confirmed = Boolean(input.bookingConfirmed && cleanEventId.length > 0);
+    await setDoc(doc(db, 'conversations', input.conversationId), {
+      conversationId: sanitizeString(input.conversationId, 128),
+      leadId: sanitizeString(input.leadId, 128),
+      customerName: sanitizeString(input.customerName, 120),
+      customerEmail: sanitizeString(input.customerEmail, 200),
+      messages: input.messages.slice(-40).map((m) => ({
+        id: sanitizeString(m.id, 64),
+        role: m.role,
+        text: sanitizeString(m.text, 4000),
+        timestamp: sanitizeString(m.timestamp, 40),
+      })),
+      intent: sanitizeString(input.intent, 120),
+      readyToBook: Boolean(input.readyToBook),
+      shouldEscalate: Boolean(input.shouldEscalate),
+      escalatedReason: sanitizeString(input.escalatedReason, 500),
+      status: input.status,
+      source: sanitizeString(input.source, 60),
+      ...(input.sessionId ? { sessionId: sanitizeString(input.sessionId, 128) } : {}),
+      ...(input.customerPhone ? { customerPhone: sanitizeString(input.customerPhone, 40) } : {}),
+      ...(input.service ? { service: sanitizeString(input.service, 120) } : {}),
+      ...(input.preferredDate ? { preferredDate: sanitizeString(input.preferredDate, 20) } : {}),
+      ...(input.preferredTime ? { preferredTime: sanitizeString(input.preferredTime, 30) } : {}),
+      ...(input.timezone ? { timezone: sanitizeString(input.timezone, 80) } : {}),
+      ...(typeof input.leadQualified === 'boolean' ? { leadQualified: input.leadQualified } : {}),
+      ...(typeof input.appointmentRequested === 'boolean'
+        ? { appointmentRequested: input.appointmentRequested }
+        : {}),
+      ...(typeof input.bookingConfirmed === 'boolean' ? { bookingConfirmed: confirmed } : {}),
+      ...(input.appointmentStatus
+        ? { appointmentStatus: sanitizeString(input.appointmentStatus, 60) }
+        : {}),
+      ...(cleanEventId ? { calendarEventId: cleanEventId } : {}),
+      ...(input.calendarEventUrl
+        ? { calendarEventUrl: sanitizeString(input.calendarEventUrl, 600) }
+        : {}),
+      ...(input.nextAction ? { nextAction: sanitizeString(input.nextAction, 120) } : {}),
+      ...(typeof input.followupConsent === 'boolean'
+        ? { followupConsent: input.followupConsent }
+        : {}),
+      ...(input.followupStatus ? { followupStatus: sanitizeString(input.followupStatus, 60) } : {}),
+      ...(typeof input.optedOut === 'boolean' ? { optedOut: input.optedOut } : {}),
+      ...(input.replyChannelId
+        ? { replyChannelId: sanitizeString(input.replyChannelId, 128) }
+        : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateConversation(
+  conversationId: string,
+  updates: Partial<{
+    leadId: string;
+    customerName: string;
+    customerEmail: string;
+    messages: ChatMessage[];
+    intent: string;
+    readyToBook: boolean;
+    shouldEscalate: boolean;
+    escalatedReason: string;
+    status: 'Active' | 'Qualified' | 'Escalated' | 'Closed';
+    sessionId: string;
+    customerPhone: string;
+    service: string;
+    preferredDate: string;
+    preferredTime: string;
+    timezone: string;
+    leadQualified: boolean;
+    appointmentRequested: boolean;
+    bookingConfirmed: boolean;
+    appointmentStatus: string;
+    calendarEventId: string;
+    calendarEventUrl: string;
+    nextAction: string;
+    followupConsent: boolean;
+    followupStatus: string;
+    optedOut: boolean;
+    replyChannelId: string;
+  }>,
+): Promise<void> {
+  const path = `conversations/${conversationId}`;
+  try {
+    const clean = { ...updates };
+    if (clean.messages) {
+      clean.messages = clean.messages.slice(-40).map((m) => ({
+        id: sanitizeString(m.id, 64),
+        role: m.role,
+        text: sanitizeString(m.text, 4000),
+        timestamp: sanitizeString(m.timestamp, 40),
+      }));
+    }
+    if (clean.bookingConfirmed === true && !clean.calendarEventId?.trim()) {
+      clean.bookingConfirmed = false;
+    }
+    await updateDoc(doc(db, 'conversations', conversationId), {
+      ...clean,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// ---------- Live Staff Reply Channel (Non-PII Real-Time Sync) ----------
+export async function publishStaffLiveReply(
+  channelId: string,
+  allStaffMessages: LiveReplyMessage[],
+): Promise<void> {
+  const cleanChannelId = sanitizeString(channelId, 128);
+  if (!cleanChannelId || cleanChannelId.length < 32) {
+    throw new Error('Invalid reply channel ID.');
+  }
+  const path = `liveReplies/${cleanChannelId}`;
+  try {
+    await setDoc(doc(db, 'liveReplies', cleanChannelId), {
+      channelId: cleanChannelId,
+      messages: allStaffMessages.slice(-40).map((m) => ({
+        id: sanitizeString(m.id, 64),
+        role: 'staff' as const,
+        text: sanitizeString(m.text, 4000),
+        timestamp: sanitizeString(m.timestamp, 40),
+        ...(m.senderName ? { senderName: sanitizeString(m.senderName, 80) } : {}),
+      })),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeToLiveStaffReplies(
+  channelId: string,
+  onReplies: (messages: LiveReplyMessage[]) => void,
+): () => void {
+  if (!channelId || channelId.length < 32) {
+    return () => {};
+  }
+  const ref = doc(db, 'liveReplies', channelId);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data() as LiveReplyRecord;
+      if (Array.isArray(data.messages)) {
+        onReplies(
+          data.messages.filter(
+            (m) => m && m.role === 'staff' && typeof m.text === 'string' && m.text.trim().length > 0,
+          ),
+        );
+      }
+    },
+    (err) => {
+      // Do not spam errors if doc doesn't exist yet or rules haven't propagated
+      console.warn('Live reply subscription unavailable:', err.code || err.message);
+    },
+  );
+}
+
+// ---------- Follow-ups CRUD ----------
+export async function listFollowups(): Promise<FollowupRecord[]> {
+  const path = 'followups';
+  try {
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as FollowupRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createFollowup(input: {
+  followupId: string;
+  leadId: string;
+  leadName: string;
+  leadEmail: string;
+  stepLabel: string;
+  scheduledAt: string;
+  status: FollowupStatus;
+  channel: 'Email' | 'Phone' | 'Manual Note';
+  message: string;
+  optOut: boolean;
+  sentAt: string;
+}): Promise<void> {
+  const path = `followups/${input.followupId}`;
+  try {
+    await setDoc(doc(db, 'followups', input.followupId), {
+      followupId: sanitizeString(input.followupId, 128),
+      leadId: sanitizeString(input.leadId, 128),
+      leadName: sanitizeString(input.leadName, 120),
+      leadEmail: sanitizeString(input.leadEmail, 200),
+      stepLabel: sanitizeString(input.stepLabel, 80),
+      scheduledAt: sanitizeString(input.scheduledAt, 40),
+      status: input.status,
+      channel: input.channel,
+      message: sanitizeString(input.message, 2000),
+      optOut: Boolean(input.optOut),
+      sentAt: sanitizeString(input.sentAt, 40),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateFollowup(
+  followupId: string,
+  updates: Partial<{
+    stepLabel: string;
+    scheduledAt: string;
+    status: FollowupStatus;
+    channel: 'Email' | 'Phone' | 'Manual Note';
+    message: string;
+    optOut: boolean;
+    sentAt: string;
+  }>,
+): Promise<void> {
+  const path = `followups/${followupId}`;
+  try {
+    await updateDoc(doc(db, 'followups', followupId), {
+      ...updates,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// ---------- Automation Logs ----------
+export async function listAutomationLogs(): Promise<AutomationLogRecord[]> {
+  const path = 'automationLogs';
+  try {
+    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as AutomationLogRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function recordAutomationLog(input: Omit<AutomationLogRecord, 'createdAt'>): Promise<void> {
+  const path = `automationLogs/${input.executionId}`;
+  try {
+    await setDoc(doc(db, 'automationLogs', input.executionId), {
+      executionId: sanitizeString(input.executionId, 128),
+      workflowName: sanitizeString(input.workflowName, 120),
+      leadId: sanitizeString(input.leadId, 128),
+      status: input.status,
+      responseMessage: sanitizeString(input.responseMessage, 2000),
+      errorDetails: sanitizeString(input.errorDetails, 2000),
+      payloadSummary: sanitizeString(input.payloadSummary, 2000),
+      httpStatus: Math.max(0, Math.min(599, Math.floor(input.httpStatus || 0))),
+      endpointType: input.endpointType,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}

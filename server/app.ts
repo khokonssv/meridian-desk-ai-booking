@@ -1,0 +1,292 @@
+import crypto from 'node:crypto';
+import express, { type Request, type Response } from 'express';
+import { z } from 'zod';
+import {
+  getLeadIntakeUrl,
+  leadIntakeSchema,
+  submitLeadIntake,
+} from './services/leadService.ts';
+import {
+  availabilityRequestSchema,
+  checkAvailability,
+  getCalendarAvailabilityUrl,
+} from './services/calendarService.ts';
+import {
+  appointmentBookSchema,
+  bookAppointment,
+  getAppointmentBookUrl,
+} from './services/appointmentService.ts';
+import {
+  followupQueueSchema,
+  followupStopSchema,
+  getFollowupQueueUrl,
+  getFollowupStopUrl,
+  queueFollowup,
+  stopFollowup,
+} from './services/followupService.ts';
+import {
+  aiChatSchema,
+  getAiChatWebhookUrl,
+  isGeminiConfigured,
+  runAiChat,
+} from './services/aiChatService.ts';
+
+function timingSafeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+const recentCallbackEvents: Array<{
+  executionId: string;
+  workflowName: string;
+  leadId: string;
+  status: 'Success' | 'Pending' | 'Failed';
+  responseMessage: string;
+  receivedAt: string;
+}> = [];
+
+const n8nEventCallbackSchema = z.object({
+  executionId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  workflowName: z.string().min(1).max(120),
+  leadId: z.string().max(128).default(''),
+  status: z.enum(['Success', 'Pending', 'Failed']),
+  responseMessage: z.string().max(2000).default(''),
+});
+
+export const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
+
+// Health check
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({ ok: true });
+});
+
+// Integration status (public URLs & booleans only, never secrets)
+app.get('/api/integrations/status', (_req: Request, res: Response) => {
+  res.json({
+    geminiConfigured: isGeminiConfigured(),
+    n8nAiChatWebhookConfigured: Boolean(getAiChatWebhookUrl()),
+    n8nAiChatWebhookUrl: getAiChatWebhookUrl(),
+    n8nLeadIntakeConfigured: true,
+    n8nProductionUrl: getLeadIntakeUrl('production'),
+    n8nTestUrl: getLeadIntakeUrl('test'),
+    n8nAvailabilityUrl: getCalendarAvailabilityUrl(),
+    n8nAppointmentBookUrl: getAppointmentBookUrl(),
+    n8nFollowupQueueUrl: getFollowupQueueUrl(),
+    n8nFollowupStopUrl: getFollowupStopUrl(),
+    n8nAuthHeaderConfigured: Boolean(process.env.N8N_WEBHOOK_SECRET?.trim()),
+    n8nCallbackSecretConfigured: Boolean(process.env.N8N_CALLBACK_SECRET?.trim()),
+    followupWebhookConfigured: true,
+    calendarAvailabilityConfigured: true,
+    calendarBookConfigured: true,
+    calendarRescheduleConfigured: Boolean(process.env.CALENDAR_RESCHEDULE_WEBHOOK_URL?.trim()),
+    calendarCancelConfigured: Boolean(process.env.CALENDAR_CANCEL_WEBHOOK_URL?.trim()),
+    hubspotNote:
+      'HubSpot contact sync runs inside your n8n lead-intake workflow and is reflected by the crmSaved field returned by the webhook.',
+    recentCallbackEvents: recentCallbackEvents.slice(0, 20),
+  });
+});
+
+// A. Lead Intake Integration
+app.post('/api/n8n/lead-intake', async (req: Request, res: Response) => {
+  const parsed = leadIntakeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      error: 'Validation failed',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await submitLeadIntake(parsed.data);
+  res.status(out.statusCode).json(out.body);
+});
+
+// B. Google Calendar Availability Integration
+app.post('/api/calendar/availability', async (req: Request, res: Response) => {
+  const parsed = availabilityRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      available: false,
+      status: 'invalid',
+      error: 'Validation failed',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await checkAvailability(parsed.data);
+  res.status(out.statusCode).json(out.body);
+});
+
+app.get('/api/calendar/availability', async (req: Request, res: Response) => {
+  const parsed = availabilityRequestSchema.safeParse({
+    startAt: req.query.startAt,
+    endAt: req.query.endAt,
+    timezone: req.query.timezone || 'America/New_York',
+    customerName: req.query.customerName || 'Guest',
+    service: req.query.service || 'Consultation',
+  });
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      available: false,
+      status: 'invalid',
+      error: 'Provide valid ISO startAt, endAt, timezone, and service query parameters.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await checkAvailability(parsed.data);
+  res.status(out.statusCode).json(out.body);
+});
+
+// C. Appointment Booking Integration
+app.post('/api/appointments/book', async (req: Request, res: Response) => {
+  const parsed = appointmentBookSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      bookingConfirmed: false,
+      appointmentStatus: 'requested',
+      error: 'Validation failed',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await bookAppointment(parsed.data);
+  res.status(out.statusCode).json(out.body);
+});
+
+// Future Reschedule / Cancel endpoints (not yet provided)
+app.patch('/api/appointments/reschedule', (_req: Request, res: Response) => {
+  res.status(501).json({
+    ok: false,
+    connected: Boolean(process.env.CALENDAR_RESCHEDULE_WEBHOOK_URL?.trim()),
+    message: 'Google Calendar reschedule webhook is not yet configured.',
+  });
+});
+
+app.delete('/api/appointments/cancel', (_req: Request, res: Response) => {
+  res.status(501).json({
+    ok: false,
+    connected: Boolean(process.env.CALENDAR_CANCEL_WEBHOOK_URL?.trim()),
+    message: 'Google Calendar cancellation webhook is not yet configured.',
+  });
+});
+
+// D. Automated Follow-Up Queue Integration
+app.post('/api/followups/queue', async (req: Request, res: Response) => {
+  const parsed = followupQueueSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      queued: false,
+      error: 'Validation failed',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await queueFollowup(parsed.data);
+  res.status(out.statusCode).json(out.body);
+});
+
+// E. Stop Follow-Up Integration
+app.post('/api/followups/stop', async (req: Request, res: Response) => {
+  const parsed = followupStopSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      stopped: false,
+      error: 'Validation failed',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await stopFollowup(parsed.data);
+  res.status(out.statusCode).json(out.body);
+});
+
+// Backwards-compatible manual send alias -> queues only if consented
+app.post('/api/followups/send', async (req: Request, res: Response) => {
+  const leadName = String(req.body?.leadName || '').trim();
+  const firstName = leadName.split(/\s+/)[0] || 'Customer';
+  const parsed = followupQueueSchema.safeParse({
+    leadId: req.body?.leadId,
+    email: req.body?.leadEmail || req.body?.email,
+    firstName,
+    service: req.body?.service || 'Consultation',
+    appointmentStatus: req.body?.appointmentStatus || 'requested',
+    followupConsent: req.body?.followupConsent === true,
+  });
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      configured: true,
+      delivered: false,
+      message: 'Explicit customer consent and valid lead details are required to queue a follow-up.',
+    });
+    return;
+  }
+  const out = await queueFollowup(parsed.data);
+  res.status(out.statusCode).json({
+    ok: out.body.ok,
+    configured: true,
+    delivered: out.body.queued,
+    message: out.body.message,
+  });
+});
+
+// F. Gemini AI Agent Integration (N8N_AI_CHAT_WEBHOOK_URL if set, else built-in server Gemini)
+app.post('/api/ai/chat', async (req: Request, res: Response) => {
+  const parsed = aiChatSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Invalid chat request payload.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await runAiChat(parsed.data);
+  res.status(out.statusCode).json(out.body);
+});
+
+// Inbound n8n execution event callback receiver
+app.post('/api/n8n/events', (req: Request, res: Response) => {
+  const secret = process.env.N8N_CALLBACK_SECRET?.trim();
+  if (secret) {
+    const provided = String(req.headers['x-webhook-secret'] || '');
+    if (!provided || !timingSafeEquals(secret, provided)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized callback signature.' });
+      return;
+    }
+  }
+
+  const parsed = n8nEventCallbackSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ ok: false, error: 'Invalid execution event payload.' });
+    return;
+  }
+
+  recentCallbackEvents.unshift({
+    ...parsed.data,
+    receivedAt: new Date().toISOString(),
+  });
+  if (recentCallbackEvents.length > 50) {
+    recentCallbackEvents.length = 50;
+  }
+
+  res.json({ ok: true, recorded: true });
+});
+
+export default app;

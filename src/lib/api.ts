@@ -1,0 +1,249 @@
+import type {
+  AppointmentBookResponse,
+  AvailabilityResponse,
+  FollowupQueueResponse,
+  FollowupStopResponse,
+  IntegrationStatus,
+  N8nLeadIntakeResponse,
+  PublicSettings,
+  WebhookMode,
+} from '../types';
+
+export interface SubmitLeadIntakeRequest {
+  leadId: string;
+  source: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  service: string;
+  message: string;
+  preferredDate: string;
+  preferredTime: string;
+  timezone: string;
+  mode: WebhookMode;
+  skipDuplicateCheck?: boolean;
+}
+
+export async function submitLeadToN8n(
+  payload: SubmitLeadIntakeRequest,
+): Promise<N8nLeadIntakeResponse> {
+  const response = await fetch('/api/n8n/lead-intake', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  const data = (await response.json()) as N8nLeadIntakeResponse & { error?: string };
+  if (!response.ok && !data.executionId) {
+    throw new Error(data.error || `Request failed with HTTP ${response.status}`);
+  }
+  return data;
+}
+
+export async function checkAppointmentAvailability(payload: {
+  startAt: string;
+  endAt: string;
+  timezone: string;
+  customerName: string;
+  service: string;
+}): Promise<AvailabilityResponse> {
+  const response = await fetch('/api/calendar/availability', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json()) as AvailabilityResponse & { error?: string };
+  if (!response.ok && !data.executionId) {
+    throw new Error(data.error || `Availability check failed (HTTP ${response.status})`);
+  }
+  return data;
+}
+
+export async function bookAppointmentViaN8n(payload: {
+  leadId: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  service: string;
+  notes: string;
+  startAt: string;
+  endAt: string;
+  timezone: string;
+  source: string;
+}): Promise<AppointmentBookResponse> {
+  const response = await fetch('/api/appointments/book', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json()) as AppointmentBookResponse & { error?: string };
+  if (!response.ok && !data.executionId) {
+    throw new Error(data.error || `Booking failed (HTTP ${response.status})`);
+  }
+  return data;
+}
+
+export async function queueFollowupViaN8n(payload: {
+  leadId: string;
+  email: string;
+  firstName: string;
+  service: string;
+  appointmentStatus: string;
+  followupConsent: boolean;
+}): Promise<FollowupQueueResponse> {
+  const response = await fetch('/api/followups/queue', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json()) as FollowupQueueResponse & { error?: string };
+  if (!response.ok && !data.executionId) {
+    throw new Error(data.error || `Follow-up queue failed (HTTP ${response.status})`);
+  }
+  return data;
+}
+
+export async function stopFollowupViaN8n(payload: {
+  leadId: string;
+  optedOut?: boolean;
+}): Promise<FollowupStopResponse> {
+  const response = await fetch('/api/followups/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ leadId: payload.leadId, optedOut: payload.optedOut ?? true }),
+  });
+  const data = (await response.json()) as FollowupStopResponse & { error?: string };
+  if (!response.ok && !data.executionId) {
+    throw new Error(data.error || `Stop follow-up failed (HTTP ${response.status})`);
+  }
+  return data;
+}
+
+export interface AiChatCustomerInfo {
+  fullName: string;
+  email: string;
+  phone: string;
+  service: string;
+  preferredDate: string;
+  preferredTime: string;
+  timezone: string;
+}
+
+export interface AiChatResponse {
+  ok: boolean;
+  success: boolean;
+  provider?: string;
+  executionId?: string;
+  httpStatus?: number;
+  sessionId: string;
+  leadId: string;
+  reply: string;
+  intent: string;
+  leadQualified: boolean;
+  appointmentRequested: boolean;
+  bookingConfirmed: boolean;
+  appointmentStatus: string;
+  calendarEventId: string;
+  calendarEventUrl: string;
+  customer: AiChatCustomerInfo;
+  nextAction: string;
+  readyToBook: boolean;
+  shouldEscalate: boolean;
+  escalatedReason: string;
+  suggestedFollowUp: string;
+  errorDetails?: string;
+}
+
+export interface AiAgentChatRequest {
+  sessionId: string;
+  leadId: string;
+  message: string;
+  customer: {
+    fullName: string;
+    email: string;
+    phone: string;
+    service: string;
+  };
+  timezone: string;
+  appointmentDurationMinutes: number;
+  knowledgeBase: PublicSettings;
+  conversationHistory: Array<{ role: 'customer' | 'assistant' | 'staff'; text: string }>;
+  provider?: 'n8n' | 'gemini-server';
+}
+
+export async function sendAiAgentMessage(
+  payload: AiAgentChatRequest,
+): Promise<AiChatResponse> {
+  const response = await fetch('/api/ai/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: payload.sessionId,
+      leadId: payload.leadId,
+      message: payload.message,
+      customer: payload.customer,
+      timezone: payload.timezone,
+      provider: payload.provider || 'n8n',
+      businessContext: {
+        businessName: payload.knowledgeBase.businessName,
+        services: payload.knowledgeBase.services.map((s) => ({
+          name: s.name,
+          duration: s.duration,
+          priceLabel: s.priceLabel,
+          description: s.description,
+        })),
+        appointmentDurationMinutes: payload.appointmentDurationMinutes || 60,
+      },
+      conversationHistory: payload.conversationHistory.slice(-30).map((m) => ({
+        role: m.role,
+        text: m.text,
+      })),
+    }),
+  });
+
+  const data = (await response.json()) as AiChatResponse & { error?: string };
+  if (!response.ok || data.success === false) {
+    throw new Error(data.error || 'Unable to reach AI booking assistant.');
+  }
+  return data;
+}
+
+export async function sendAiChatMessage(
+  messages: Array<{ role: 'customer' | 'assistant' | 'staff'; text: string }>,
+  knowledgeBase: PublicSettings,
+  options?: {
+    sessionId?: string;
+    leadId?: string;
+    customer?: { fullName: string; email: string; phone: string; service: string };
+    timezone?: string;
+    appointmentDurationMinutes?: number;
+  },
+): Promise<AiChatResponse> {
+  const trimmed = messages.slice(-30);
+  const latest = trimmed[trimmed.length - 1]?.text || '';
+  const history = trimmed.slice(0, -1);
+  return sendAiAgentMessage({
+    sessionId: options?.sessionId || `sess_staff_${Date.now()}`,
+    leadId: options?.leadId || '',
+    message: latest,
+    customer: options?.customer || {
+      fullName: '',
+      email: '',
+      phone: '',
+      service: knowledgeBase.services[0]?.name || '',
+    },
+    timezone: options?.timezone || knowledgeBase.defaultTimezone || 'America/New_York',
+    appointmentDurationMinutes: options?.appointmentDurationMinutes || 60,
+    knowledgeBase,
+    conversationHistory: history,
+    provider: 'n8n',
+  });
+}
+
+export async function fetchIntegrationStatus(): Promise<IntegrationStatus> {
+  const response = await fetch('/api/integrations/status');
+  if (!response.ok) {
+    throw new Error(`Unable to fetch integration status (HTTP ${response.status})`);
+  }
+  return (await response.json()) as IntegrationStatus;
+}

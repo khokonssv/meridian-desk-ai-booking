@@ -1,0 +1,546 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Shared Primitives ----------
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() >= 3 && email.size() <= 200 && email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'khokonh819@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function isStaff() {
+      return isAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'manager', 'staff']
+      );
+    }
+
+    // ---------- Validation Blueprints ----------
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'email', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidEmail(data.email)
+        && data.role in ['admin', 'manager', 'staff']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLead(data) {
+      return data.keys().hasAll([
+          'leadId', 'fullName', 'email', 'phone', 'service', 'message',
+          'preferredDate', 'preferredTime', 'timezone', 'source', 'status',
+          'hubspotSynced', 'acknowledgementEmailSent', 'webhookMode',
+          'webhookStatus', 'followUpOptOut', 'followupConsent', 'followupQueueStatus',
+          'notes', 'lastContactedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'leadId', 'fullName', 'email', 'phone', 'service', 'message',
+          'preferredDate', 'preferredTime', 'timezone', 'source', 'status',
+          'hubspotSynced', 'acknowledgementEmailSent', 'webhookMode',
+          'webhookStatus', 'followUpOptOut', 'followupConsent', 'followupQueueStatus',
+          'notes', 'lastContactedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.leadId)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && isValidEmail(data.email)
+        && data.phone is string && data.phone.size() <= 40
+        && data['service'] is string && data['service'].size() >= 1 && data['service'].size() <= 120
+        && data.message is string && data.message.size() <= 2500
+        && data.preferredDate is string && data.preferredDate.size() <= 20
+        && data.preferredTime is string && data.preferredTime.size() <= 30
+        && data.timezone is string && data.timezone.size() <= 80
+        && data.source is string && data.source.size() <= 60
+        && data.status in ['New', 'Contacted', 'Qualified', 'Appointment Requested', 'Booked', 'Lost']
+        && data.hubspotSynced is bool
+        && data.acknowledgementEmailSent is bool
+        && data.webhookMode in ['production', 'test', 'manual']
+        && data.webhookStatus in ['Success', 'Pending', 'Failed']
+        && data.followUpOptOut is bool
+        && data.followupConsent is bool
+        && data.followupQueueStatus in ['none', 'queued', 'stopped', 'failed', 'blocked']
+        && data.notes is string && data.notes.size() <= 2000
+        && data.lastContactedAt is string && data.lastContactedAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppointment(data) {
+      return data.keys().hasAll([
+          'appointmentId', 'leadId', 'fullName', 'email', 'phone', 'service',
+          'preferredDate', 'preferredTime', 'timezone', 'startAt', 'endAt',
+          'calendarEventId', 'calendarEventUrl', 'status', 'bookingConfirmed',
+          'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'appointmentId', 'leadId', 'fullName', 'email', 'phone', 'service',
+          'preferredDate', 'preferredTime', 'timezone', 'startAt', 'endAt',
+          'calendarEventId', 'calendarEventUrl', 'status', 'bookingConfirmed',
+          'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.appointmentId)
+        && isValidId(data.leadId)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && isValidEmail(data.email)
+        && data.phone is string && data.phone.size() <= 40
+        && data['service'] is string && data['service'].size() >= 1 && data['service'].size() <= 120
+        && data.preferredDate is string && data.preferredDate.size() <= 20
+        && data.preferredTime is string && data.preferredTime.size() <= 30
+        && data.timezone is string && data.timezone.size() <= 80
+        && data.startAt is string && data.startAt.size() <= 50
+        && data.endAt is string && data.endAt.size() <= 50
+        && data.calendarEventId is string && data.calendarEventId.size() <= 200
+        && data.calendarEventUrl is string && data.calendarEventUrl.size() <= 600
+        && data.status in ['Requested', 'Pending Confirmation', 'Confirmed', 'Rescheduled', 'Cancelled']
+        && data.bookingConfirmed is bool
+        && (!data.bookingConfirmed || data.calendarEventId.size() > 0)
+        && data.notes is string && data.notes.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll([
+          'conversationId', 'leadId', 'customerName', 'customerEmail',
+          'messages', 'intent', 'readyToBook', 'shouldEscalate',
+          'escalatedReason', 'status', 'source', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'conversationId', 'leadId', 'customerName', 'customerEmail',
+          'messages', 'intent', 'readyToBook', 'shouldEscalate',
+          'escalatedReason', 'status', 'source', 'createdAt', 'updatedAt',
+          'sessionId', 'customerPhone', 'service', 'preferredDate', 'preferredTime',
+          'timezone', 'leadQualified', 'appointmentRequested', 'bookingConfirmed',
+          'appointmentStatus', 'calendarEventId', 'calendarEventUrl', 'nextAction',
+          'followupConsent', 'followupStatus', 'optedOut', 'replyChannelId'
+        ])
+        && isValidId(data.conversationId)
+        && data.leadId is string && data.leadId.size() <= 128
+        && data.customerName is string && data.customerName.size() <= 120
+        && data.customerEmail is string && data.customerEmail.size() <= 200
+        && data.messages is list && data.messages.size() <= 40
+        && (data.messages.size() == 0 || (data.messages[0] is map && data.messages[0].text is string && data.messages[0].text.size() <= 4000))
+        && data.intent is string && data.intent.size() <= 120
+        && data.readyToBook is bool
+        && data.shouldEscalate is bool
+        && data.escalatedReason is string && data.escalatedReason.size() <= 500
+        && data.status in ['Active', 'Qualified', 'Escalated', 'Closed']
+        && data.source is string && data.source.size() <= 60
+        && (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() <= 128))
+        && (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 40))
+        && (!('service' in data) || (data['service'] is string && data['service'].size() <= 120))
+        && (!('preferredDate' in data) || (data.preferredDate is string && data.preferredDate.size() <= 20))
+        && (!('preferredTime' in data) || (data.preferredTime is string && data.preferredTime.size() <= 30))
+        && (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 80))
+        && (!('leadQualified' in data) || data.leadQualified is bool)
+        && (!('appointmentRequested' in data) || data.appointmentRequested is bool)
+        && (!('bookingConfirmed' in data) || data.bookingConfirmed is bool)
+        && (!('appointmentStatus' in data) || (data.appointmentStatus is string && data.appointmentStatus.size() <= 60))
+        && (!('calendarEventId' in data) || (data.calendarEventId is string && data.calendarEventId.size() <= 200))
+        && (!('calendarEventUrl' in data) || (data.calendarEventUrl is string && data.calendarEventUrl.size() <= 600))
+        && (!('nextAction' in data) || (data.nextAction is string && data.nextAction.size() <= 120))
+        && (!('followupConsent' in data) || data.followupConsent is bool)
+        && (!('followupStatus' in data) || (data.followupStatus is string && data.followupStatus.size() <= 60))
+        && (!('optedOut' in data) || data.optedOut is bool)
+        && (!('replyChannelId' in data) || (data.replyChannelId is string && data.replyChannelId.size() <= 128))
+        && (!('bookingConfirmed' in data) || !data.bookingConfirmed || ('calendarEventId' in data && data.calendarEventId.size() > 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLiveReply(data) {
+      return data.keys().hasAll(['channelId', 'messages', 'updatedAt'])
+        && data.keys().hasOnly(['channelId', 'messages', 'updatedAt'])
+        && isValidId(data.channelId)
+        && data.channelId.size() >= 32
+        && data.messages is list && data.messages.size() <= 40
+        && (data.messages.size() == 0 || (
+          data.messages[0] is map &&
+          data.messages[0].text is string &&
+          data.messages[0].text.size() <= 4000
+        ))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFollowup(data) {
+      return data.keys().hasAll([
+          'followupId', 'leadId', 'leadName', 'leadEmail', 'stepLabel',
+          'scheduledAt', 'status', 'channel', 'message', 'optOut',
+          'sentAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'followupId', 'leadId', 'leadName', 'leadEmail', 'stepLabel',
+          'scheduledAt', 'status', 'channel', 'message', 'optOut',
+          'sentAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.followupId)
+        && isValidId(data.leadId)
+        && data.leadName is string && data.leadName.size() <= 120
+        && isValidEmail(data.leadEmail)
+        && data.stepLabel is string && data.stepLabel.size() <= 80
+        && data.scheduledAt is string && data.scheduledAt.size() <= 40
+        && data.status in ['Scheduled', 'Pending', 'Sent', 'Paused', 'Opted Out', 'Completed']
+        && data.channel in ['Email', 'Phone', 'Manual Note']
+        && data.message is string && data.message.size() <= 2000
+        && data.optOut is bool
+        && data.sentAt is string && data.sentAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAutomationLog(data) {
+      return data.keys().hasAll([
+          'executionId', 'workflowName', 'leadId', 'status', 'responseMessage',
+          'errorDetails', 'payloadSummary', 'httpStatus', 'endpointType', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'executionId', 'workflowName', 'leadId', 'status', 'responseMessage',
+          'errorDetails', 'payloadSummary', 'httpStatus', 'endpointType', 'createdAt'
+        ])
+        && isValidId(data.executionId)
+        && data.workflowName is string && data.workflowName.size() >= 1 && data.workflowName.size() <= 120
+        && data.leadId is string && data.leadId.size() <= 128
+        && data.status in ['Success', 'Pending', 'Failed']
+        && data.responseMessage is string && data.responseMessage.size() <= 2000
+        && data.errorDetails is string && data.errorDetails.size() <= 2000
+        && data.payloadSummary is string && data.payloadSummary.size() <= 2000
+        && data.httpStatus is int && data.httpStatus >= 0 && data.httpStatus <= 599
+        && data.endpointType in ['production', 'test', 'unconfigured']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPublicSettings(data) {
+      return data.keys().hasAll([
+          'businessName', 'description', 'locations', 'defaultTimezone',
+          'assistantName', 'assistantTone', 'bookingPolicy', 'cancellationPolicy',
+          'services', 'businessHours', 'faqs', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'businessName', 'description', 'locations', 'defaultTimezone',
+          'assistantName', 'assistantTone', 'bookingPolicy', 'cancellationPolicy',
+          'services', 'businessHours', 'faqs', 'updatedAt'
+        ])
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120
+        && data.description is string && data.description.size() <= 1500
+        && data.locations is list && data.locations.size() <= 10
+        && (data.locations.size() == 0 || data.locations[0] is string)
+        && data.defaultTimezone is string && data.defaultTimezone.size() <= 80
+        && data.assistantName is string && data.assistantName.size() <= 80
+        && data.assistantTone is string && data.assistantTone.size() <= 80
+        && data.bookingPolicy is string && data.bookingPolicy.size() <= 1500
+        && data.cancellationPolicy is string && data.cancellationPolicy.size() <= 1500
+        && data.services is list && data.services.size() <= 30
+        && (data.services.size() == 0 || data.services[0] is map)
+        && data.businessHours is list && data.businessHours.size() <= 7
+        && (data.businessHours.size() == 0 || data.businessHours[0] is map)
+        && data.faqs is list && data.faqs.size() <= 30
+        && (data.faqs.size() == 0 || data.faqs[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBusinessSettings(data) {
+      return data.keys().hasAll([
+          'n8nMode', 'escalationEmail', 'hubspotStatusNote',
+          'emailAlerts', 'escalationAlerts', 'dailyDigest',
+          'followUpSequenceEnabled', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'n8nMode', 'escalationEmail', 'hubspotStatusNote',
+          'emailAlerts', 'escalationAlerts', 'dailyDigest',
+          'followUpSequenceEnabled', 'updatedAt'
+        ])
+        && data.n8nMode in ['test', 'production']
+        && data.escalationEmail is string && data.escalationEmail.size() <= 200
+        && data.hubspotStatusNote is string && data.hubspotStatusNote.size() <= 500
+        && data.emailAlerts is bool
+        && data.escalationAlerts is bool
+        && data.dailyDigest is bool
+        && data.followUpSequenceEnabled is bool
+        && data.updatedAt is timestamp;
+    }
+
+    // ---------- Users Collection ----------
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (
+        (isVerified() && request.auth.uid == userId) || isAdmin()
+      );
+      allow list: if isAdmin();
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == userId
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedAdmin() && incoming().role == 'admin') ||
+          (!isBootstrappedAdmin() && incoming().role == 'staff')
+        );
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])) ||
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    // ---------- Leads Collection ----------
+
+    match /leads/{leadId} {
+      allow get: if isValidId(leadId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isValidId(leadId)
+        && isValidLead(incoming())
+        && incoming().leadId == leadId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().status in ['New', 'Appointment Requested', 'Booked'] && incoming().notes == '') ||
+          isStaff()
+        );
+
+      allow update: if isStaff()
+        && isValidId(leadId)
+        && isValidLead(incoming())
+        && incoming().leadId == existing().leadId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'email', 'phone', 'service', 'message',
+            'preferredDate', 'preferredTime', 'timezone', 'source',
+            'status', 'hubspotSynced', 'acknowledgementEmailSent',
+            'webhookMode', 'webhookStatus', 'followUpOptOut',
+            'followupConsent', 'followupQueueStatus',
+            'notes', 'lastContactedAt', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(leadId) && isAdmin();
+    }
+
+    // ---------- Appointments Collection ----------
+
+    match /appointments/{appointmentId} {
+      allow get: if isValidId(appointmentId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isValidId(appointmentId)
+        && isValidAppointment(incoming())
+        && incoming().appointmentId == appointmentId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          exists(/databases/$(database)/documents/leads/$(incoming().leadId)) ||
+          existsAfter(/databases/$(database)/documents/leads/$(incoming().leadId))
+        )
+        && (
+          (incoming().status == 'Requested' && incoming().bookingConfirmed == false && incoming().calendarEventId == '' && incoming().notes == '') ||
+          (incoming().status == 'Confirmed' && incoming().bookingConfirmed == true && incoming().calendarEventId.size() > 0 && incoming().notes == '') ||
+          isStaff()
+        );
+
+      allow update: if isStaff()
+        && isValidId(appointmentId)
+        && isValidAppointment(incoming())
+        && incoming().appointmentId == existing().appointmentId
+        && incoming().leadId == existing().leadId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().status != 'Cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'preferredDate', 'preferredTime', 'timezone', 'startAt', 'endAt', 'service',
+              'calendarEventId', 'calendarEventUrl', 'status', 'bookingConfirmed', 'notes', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(appointmentId) && isAdmin();
+    }
+
+    // ---------- Conversations Collection ----------
+
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isValidId(conversationId)
+        && isValidConversation(incoming())
+        && incoming().conversationId == conversationId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isStaff()
+        && isValidId(conversationId)
+        && isValidConversation(incoming())
+        && incoming().conversationId == existing().conversationId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'leadId', 'customerName', 'customerEmail', 'messages',
+            'intent', 'readyToBook', 'shouldEscalate', 'escalatedReason',
+            'status', 'updatedAt', 'sessionId', 'customerPhone', 'service',
+            'preferredDate', 'preferredTime', 'timezone', 'leadQualified',
+            'appointmentRequested', 'bookingConfirmed', 'appointmentStatus',
+            'calendarEventId', 'calendarEventUrl', 'nextAction',
+            'followupConsent', 'followupStatus', 'optedOut', 'replyChannelId'
+          ])
+        );
+
+      allow delete: if isValidId(conversationId) && isAdmin();
+    }
+
+    // ---------- Followups Collection ----------
+
+    match /followups/{followupId} {
+      allow get: if isValidId(followupId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isStaff()
+        && isValidId(followupId)
+        && isValidFollowup(incoming())
+        && incoming().followupId == followupId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/leads/$(incoming().leadId));
+
+      allow update: if isStaff()
+        && isValidId(followupId)
+        && isValidFollowup(incoming())
+        && incoming().followupId == existing().followupId
+        && incoming().leadId == existing().leadId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'stepLabel', 'scheduledAt', 'status', 'channel', 'message', 'optOut', 'sentAt', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(followupId) && isAdmin();
+    }
+
+    // ---------- Automation Logs Collection ----------
+
+    match /automationLogs/{executionId} {
+      allow get: if isValidId(executionId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isValidId(executionId)
+        && isValidAutomationLog(incoming())
+        && incoming().executionId == executionId
+        && incoming().createdAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(executionId)
+        && isValidAutomationLog(incoming())
+        && incoming().executionId == existing().executionId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'responseMessage', 'errorDetails', 'httpStatus'
+        ]);
+
+      allow delete: if isValidId(executionId) && isAdmin();
+    }
+
+    // ---------- Settings Collection (Split Public / Private) ----------
+
+    match /settings/{docId} {
+      allow get: if (docId == 'public') || (docId == 'business' && isStaff());
+      allow list: if isStaff();
+
+      allow create: if isAdmin() && (
+        (docId == 'public' && isValidPublicSettings(incoming()) && incoming().updatedAt == request.time) ||
+        (docId == 'business' && isValidBusinessSettings(incoming()) && incoming().updatedAt == request.time)
+      );
+
+      allow update: if isAdmin() && (
+        (docId == 'public' && isValidPublicSettings(incoming()) && incoming().updatedAt == request.time) ||
+        (docId == 'business' && isValidBusinessSettings(incoming()) && incoming().updatedAt == request.time)
+      );
+
+      allow delete: if false;
+    }
+
+    // ---------- Live Staff Replies (Non-PII, Unguessable Capability Channel) ----------
+
+    match /liveReplies/{channelId} {
+      allow get: if isValidId(channelId) && (isStaff() || channelId.size() >= 32);
+      allow list: if isStaff();
+
+      allow create: if isStaff()
+        && isValidId(channelId)
+        && isValidLiveReply(incoming())
+        && incoming().channelId == channelId
+        && incoming().updatedAt == request.time;
+
+      allow update: if isStaff()
+        && isValidId(channelId)
+        && isValidLiveReply(incoming())
+        && incoming().channelId == existing().channelId
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(channelId) && isAdmin();
+    }
+  }
+}

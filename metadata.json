@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Desk",
+  "description": "AI-powered lead management, appointment booking, customer communication, and n8n automation dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
