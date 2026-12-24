@@ -10,6 +10,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   query,
 } from 'firebase/firestore';
@@ -24,6 +25,9 @@ import type {
   BusinessSettings,
   ChatMessage,
   ConversationRecord,
+  DoctorRecord,
+  DoctorSlotRecord,
+  DoctorSlotStatus,
   FollowupRecord,
   FollowupStatus,
   LeadRecord,
@@ -35,6 +39,7 @@ import type {
   UserProfile,
   UserRole,
 } from '../types';
+import { buildDeterministicSlotId } from './doctorAvailability';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { generateId, sanitizeString } from './formatters';
 
@@ -179,12 +184,16 @@ export async function persistPublicIntakeBatch(input: {
   calendarEventId: string;
   calendarEventUrl: string;
   bookingConfirmed: boolean;
+  doctorId?: string;
+  doctorName?: string;
   webhookResult: N8nLeadIntakeResponse;
-}): Promise<{ appointmentId: string; executionId: string }> {
+}): Promise<{ appointmentId: string; executionId: string; slotReserved: boolean }> {
   const appointmentId = generateId('appt');
   const executionId = sanitizeString(input.webhookResult.executionId || generateId('exec'), 128);
   const webhookStatus = input.webhookResult.ok ? 'Success' : 'Failed';
   const confirmed = Boolean(input.bookingConfirmed && input.calendarEventId.trim().length > 0);
+  const cleanDoctorId = sanitizeString(input.doctorId || '', 128);
+  const cleanDoctorName = sanitizeString(input.doctorName || '', 120);
 
   const leadData: LeadRecord = {
     leadId: sanitizeString(input.leadId, 128),
@@ -207,6 +216,8 @@ export async function persistPublicIntakeBatch(input: {
     followupQueueStatus: confirmed ? 'stopped' : input.followupQueueStatus,
     notes: '',
     lastContactedAt: '',
+    ...(cleanDoctorId ? { doctorId: cleanDoctorId } : {}),
+    ...(cleanDoctorName ? { doctorName: cleanDoctorName } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -228,6 +239,8 @@ export async function persistPublicIntakeBatch(input: {
     status: confirmed ? 'Confirmed' : 'Requested',
     bookingConfirmed: confirmed,
     notes: '',
+    ...(cleanDoctorId ? { doctorId: cleanDoctorId } : {}),
+    ...(cleanDoctorName ? { doctorName: cleanDoctorName } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -240,7 +253,7 @@ export async function persistPublicIntakeBatch(input: {
     responseMessage: sanitizeString(input.webhookResult.message || '', 2000),
     errorDetails: sanitizeString(input.webhookResult.errorDetails || '', 2000),
     payloadSummary: sanitizeString(
-      `${leadData.fullName} · ${leadData.service} · ${leadData.preferredDate || 'No date'} ${leadData.preferredTime || ''}`.trim(),
+      `${leadData.fullName} · ${leadData.service}${cleanDoctorName ? ` · ${cleanDoctorName}` : ''} · ${leadData.preferredDate || 'No date'} ${leadData.preferredTime || ''}`.trim(),
       2000,
     ),
     httpStatus: Math.max(0, Math.min(599, Math.floor(input.webhookResult.httpStatus || 0))),
@@ -254,10 +267,55 @@ export async function persistPublicIntakeBatch(input: {
     batch.set(doc(db, 'appointments', appointmentId), appointmentData);
     batch.set(doc(db, 'automationLogs', executionId), logData);
     await batch.commit();
-    return { appointmentId, executionId };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'leads+appointments+automationLogs');
   }
+
+  // Reserve a non-PII slot occupancy record so future visitors automatically see this doctor's slot as taken
+  let slotReserved = false;
+  if (
+    cleanDoctorId &&
+    /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(leadData.preferredDate) &&
+    appointmentData.startAt.length >= 10 &&
+    appointmentData.endAt.length >= 10
+  ) {
+    const slotId = buildDeterministicSlotId(
+      cleanDoctorId,
+      leadData.preferredDate,
+      leadData.preferredTime,
+    );
+    const slotRef = doc(db, 'doctorSlots', slotId);
+    try {
+      const existingSlot = await getDoc(slotRef);
+      if (!existingSlot.exists()) {
+        await setDoc(slotRef, {
+          slotId,
+          doctorId: cleanDoctorId,
+          date: leadData.preferredDate,
+          startAt: appointmentData.startAt,
+          endAt: appointmentData.endAt,
+          status: confirmed ? 'booked' : 'requested',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        slotReserved = true;
+      } else if (confirmed) {
+        await updateDoc(slotRef, {
+          date: leadData.preferredDate,
+          startAt: appointmentData.startAt,
+          endAt: appointmentData.endAt,
+          status: 'booked',
+          updatedAt: serverTimestamp(),
+        });
+        slotReserved = true;
+      }
+    } catch (slotErr) {
+      // Do not fail the already-saved patient intake if the slot was reserved concurrently
+      console.warn('Doctor slot reservation skipped:', slotErr);
+    }
+  }
+
+  return { appointmentId, executionId, slotReserved };
 }
 
 // ---------- Leads CRUD ----------
@@ -296,6 +354,8 @@ export async function createManualLead(input: Omit<LeadRecord, 'createdAt' | 'up
       followupQueueStatus: input.followupQueueStatus || 'none',
       notes: sanitizeString(input.notes, 2000),
       lastContactedAt: sanitizeString(input.lastContactedAt, 40),
+      ...(input.doctorId ? { doctorId: sanitizeString(input.doctorId, 128) } : {}),
+      ...(input.doctorName ? { doctorName: sanitizeString(input.doctorName, 120) } : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -326,6 +386,8 @@ export async function updateLead(
     followupQueueStatus: 'none' | 'queued' | 'stopped' | 'failed' | 'blocked';
     notes: string;
     lastContactedAt: string;
+    doctorId: string;
+    doctorName: string;
   }>,
 ): Promise<void> {
   const path = `leads/${leadId}`;
@@ -374,6 +436,8 @@ export async function updateAppointment(
     status: AppointmentStatus;
     bookingConfirmed: boolean;
     notes: string;
+    doctorId: string;
+    doctorName: string;
   }>,
 ): Promise<void> {
   const path = `appointments/${appointmentId}`;
@@ -704,3 +768,228 @@ export async function recordAutomationLog(input: Omit<AutomationLogRecord, 'crea
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
+
+// ---------- Doctors CRUD (Non-PII Profiles & Schedules) ----------
+export async function listDoctors(): Promise<DoctorRecord[]> {
+  const path = 'doctors';
+  try {
+    const q = query(collection(db, path), orderBy('name', 'asc'), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as DoctorRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listActiveDoctors(): Promise<DoctorRecord[]> {
+  const path = 'doctors';
+  try {
+    const q = query(collection(db, path), where('active', '==', true), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as DoctorRecord)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch (error) {
+    console.warn('Unable to load active doctors:', error);
+    return [];
+  }
+}
+
+export async function saveDoctor(
+  doctor: Omit<DoctorRecord, 'createdAt' | 'updatedAt'>,
+  isNew: boolean,
+): Promise<void> {
+  const cleanId = sanitizeString(doctor.doctorId, 128);
+  const path = `doctors/${cleanId}`;
+  const allowedCategories = new Set([
+    'Preventive & General',
+    'Cosmetic',
+    'Restorative',
+    'Specialty & Urgent',
+  ]);
+  const cleanCategories = Array.isArray(doctor.categories)
+    ? Array.from(
+        new Set(
+          doctor.categories
+            .map((c) => sanitizeString(c, 60))
+            .filter((c) => allowedCategories.has(c)),
+        ),
+      ).slice(0, 10)
+    : undefined;
+  const rawPhoto = typeof doctor.photoUrl === 'string' ? doctor.photoUrl.trim() : undefined;
+  const safePhoto =
+    rawPhoto === undefined
+      ? undefined
+      : rawPhoto === '' ||
+          (rawPhoto.length <= 80000 &&
+            (rawPhoto.startsWith('https://') ||
+              /^data:image\/(jpeg|jpg|png|webp);base64,.+/.test(rawPhoto)))
+        ? rawPhoto
+        : '';
+  const payload = {
+    doctorId: cleanId,
+    name: sanitizeString(doctor.name, 120),
+    title: sanitizeString(doctor.title, 60),
+    specialty: sanitizeString(doctor.specialty, 120),
+    qualification: sanitizeString(doctor.qualification, 200),
+    bio: sanitizeString(doctor.bio, 1500),
+    active: Boolean(doctor.active),
+    slotDurationMinutes: Math.max(15, Math.min(180, Math.round(doctor.slotDurationMinutes || 60))),
+    consultationFeeNote: sanitizeString(doctor.consultationFeeNote, 120),
+    services: doctor.services
+      .map((s) => sanitizeString(s, 120))
+      .filter(Boolean)
+      .slice(0, 30),
+    ...(cleanCategories !== undefined ? { categories: cleanCategories } : {}),
+    ...(safePhoto !== undefined ? { photoUrl: safePhoto } : {}),
+    workingHours: doctor.workingHours.slice(0, 7).map((h) => ({
+      day: sanitizeString(h.day, 20),
+      open: sanitizeString(h.open, 10),
+      close: sanitizeString(h.close, 10),
+      closed: Boolean(h.closed),
+    })),
+    linkedUid: sanitizeString(doctor.linkedUid || '', 128),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (isNew) {
+      await setDoc(doc(db, 'doctors', cleanId), {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(doc(db, 'doctors', cleanId), payload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+  }
+}
+
+export async function updateDoctorSchedule(
+  doctorId: string,
+  updates: Partial<{
+    workingHours: DoctorRecord['workingHours'];
+    slotDurationMinutes: number;
+    active: boolean;
+    services: string[];
+    bio: string;
+    photoUrl: string;
+  }>,
+): Promise<void> {
+  const path = `doctors/${doctorId}`;
+  const cleanUpdates = { ...updates };
+  if (typeof cleanUpdates.photoUrl === 'string') {
+    const trimmed = cleanUpdates.photoUrl.trim();
+    cleanUpdates.photoUrl =
+      trimmed === '' ||
+      (trimmed.length <= 80000 &&
+        (trimmed.startsWith('https://') ||
+          /^data:image\/(jpeg|jpg|png|webp);base64,.+/.test(trimmed)))
+        ? trimmed
+        : '';
+  }
+  try {
+    await updateDoc(doc(db, 'doctors', doctorId), {
+      ...cleanUpdates,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteDoctor(doctorId: string): Promise<void> {
+  const path = `doctors/${doctorId}`;
+  try {
+    await deleteDoc(doc(db, 'doctors', doctorId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------- Doctor Slots CRUD (Non-PII Occupancy) ----------
+export async function listDoctorSlots(): Promise<DoctorSlotRecord[]> {
+  const path = 'doctorSlots';
+  try {
+    const q = query(collection(db, path), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as DoctorSlotRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listPublicDoctorSlots(
+  doctorId?: string,
+  date?: string,
+): Promise<DoctorSlotRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'doctorSlots'),
+      where('status', 'in', ['booked', 'requested', 'blocked']),
+      limit(200),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as DoctorSlotRecord)
+      .filter((s) => {
+        if (doctorId && s.doctorId !== doctorId) return false;
+        if (date && s.date !== date) return false;
+        return true;
+      });
+  } catch (error) {
+    console.warn('Unable to load public doctor slots:', error);
+    return [];
+  }
+}
+
+export async function createDoctorSlot(input: {
+  slotId: string;
+  doctorId: string;
+  date: string;
+  startAt: string;
+  endAt: string;
+  status: DoctorSlotStatus;
+}): Promise<void> {
+  const cleanSlotId = sanitizeString(input.slotId, 128);
+  const path = `doctorSlots/${cleanSlotId}`;
+  const ref = doc(db, 'doctorSlots', cleanSlotId);
+  let exists = false;
+  try {
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+    if (exists) {
+      await updateDoc(ref, {
+        date: sanitizeString(input.date, 20),
+        startAt: sanitizeString(input.startAt, 50),
+        endAt: sanitizeString(input.endAt, 50),
+        status: input.status,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        slotId: cleanSlotId,
+        doctorId: sanitizeString(input.doctorId, 128),
+        date: sanitizeString(input.date, 20),
+        startAt: sanitizeString(input.startAt, 50),
+        endAt: sanitizeString(input.endAt, 50),
+        status: input.status,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, exists ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function deleteDoctorSlot(slotId: string): Promise<void> {
+  const path = `doctorSlots/${slotId}`;
+  try {
+    await deleteDoc(doc(db, 'doctorSlots', slotId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

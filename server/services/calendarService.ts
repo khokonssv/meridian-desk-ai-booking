@@ -14,6 +14,8 @@ export const availabilityRequestSchema = z.object({
   timezone: z.string().trim().min(1).max(80).default('America/New_York'),
   customerName: z.string().trim().max(120).default('Guest'),
   service: z.string().trim().min(1).max(120),
+  doctorId: z.string().trim().max(128).optional().default(''),
+  doctorName: z.string().trim().max(120).optional().default(''),
 });
 
 export async function checkAvailability(input: z.infer<typeof availabilityRequestSchema>) {
@@ -47,6 +49,8 @@ export async function checkAvailability(input: z.infer<typeof availabilityReques
       timezone: input.timezone,
       customerName: input.customerName || 'Guest',
       service: input.service,
+      ...(input.doctorId ? { doctorId: input.doctorId } : {}),
+      ...(input.doctorName ? { doctorName: input.doctorName } : {}),
     },
     {
       timeoutMs: 15_000,

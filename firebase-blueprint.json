@@ -120,6 +120,14 @@
           "type": "string",
           "maxLength": 40
         },
+        "doctorId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "doctorName": {
+          "type": "string",
+          "maxLength": 120
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -226,6 +234,14 @@
         "notes": {
           "type": "string",
           "maxLength": 2000
+        },
+        "doctorId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "doctorName": {
+          "type": "string",
+          "maxLength": 120
         },
         "createdAt": {
           "type": "string",
@@ -636,6 +652,146 @@
         "followUpSequenceEnabled",
         "updatedAt"
       ]
+    },
+    "Doctor": {
+      "title": "Doctor",
+      "description": "Non-PII clinic doctor profile, offered services, and weekly working hours schedule.",
+      "type": "object",
+      "properties": {
+        "doctorId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "specialty": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "qualification": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "bio": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "slotDurationMinutes": {
+          "type": "integer"
+        },
+        "consultationFeeNote": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "services": {
+          "type": "array",
+          "description": "Bounded list of up to 30 service names offered by this doctor."
+        },
+        "categories": {
+          "type": "array",
+          "description": "Optional bounded list of up to 10 clinic service categories assigned to this doctor."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 80000,
+          "description": "Optional doctor profile image (HTTPS URL or compact resized WebP/JPEG data URL)."
+        },
+        "workingHours": {
+          "type": "array",
+          "description": "Bounded list of up to 7 day schedules."
+        },
+        "linkedUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "doctorId",
+        "name",
+        "title",
+        "specialty",
+        "qualification",
+        "bio",
+        "active",
+        "slotDurationMinutes",
+        "consultationFeeNote",
+        "services",
+        "workingHours",
+        "linkedUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DoctorSlot": {
+      "title": "DoctorSlot",
+      "description": "Non-PII occupied or blocked time slot for a doctor, containing no patient details.",
+      "type": "object",
+      "properties": {
+        "slotId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "doctorId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "startAt": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "endAt": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "status": {
+          "type": "string",
+          "enum": ["booked", "requested", "blocked"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "slotId",
+        "doctorId",
+        "date",
+        "startAt",
+        "endAt",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -684,6 +840,14 @@
         "required": ["channelId", "messages", "updatedAt"]
       },
       "description": "Real-time staff-to-visitor replies containing no customer PII."
+    },
+    "/doctors/{doctorId}": {
+      "schema": { "$ref": "#/entities/Doctor" },
+      "description": "Non-PII clinic doctor profiles, specialties, and weekly working hours schedules."
+    },
+    "/doctorSlots/{slotId}": {
+      "schema": { "$ref": "#/entities/DoctorSlot" },
+      "description": "Non-PII time slot occupancy records used to check doctor availability without exposing patient PII."
     }
   }
 }

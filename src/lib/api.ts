@@ -20,6 +20,8 @@ export interface SubmitLeadIntakeRequest {
   preferredDate: string;
   preferredTime: string;
   timezone: string;
+  doctorId?: string;
+  doctorName?: string;
   mode: WebhookMode;
   skipDuplicateCheck?: boolean;
 }
@@ -46,6 +48,8 @@ export async function checkAppointmentAvailability(payload: {
   timezone: string;
   customerName: string;
   service: string;
+  doctorId?: string;
+  doctorName?: string;
 }): Promise<AvailabilityResponse> {
   const response = await fetch('/api/calendar/availability', {
     method: 'POST',
@@ -70,6 +74,8 @@ export async function bookAppointmentViaN8n(payload: {
   endAt: string;
   timezone: string;
   source: string;
+  doctorId?: string;
+  doctorName?: string;
 }): Promise<AppointmentBookResponse> {
   const response = await fetch('/api/appointments/book', {
     method: 'POST',

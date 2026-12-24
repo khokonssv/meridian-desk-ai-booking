@@ -29,6 +29,7 @@ export type WebhookMode = 'test' | 'production';
 
 export type NavSection =
   | 'dashboard'
+  | 'doctors'
   | 'leads'
   | 'appointments'
   | 'conversations'
@@ -67,6 +68,8 @@ export interface LeadRecord {
   followupQueueStatus: 'none' | 'queued' | 'stopped' | 'failed' | 'blocked';
   notes: string;
   lastContactedAt: string;
+  doctorId?: string;
+  doctorName?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -88,6 +91,47 @@ export interface AppointmentRecord {
   status: AppointmentStatus;
   bookingConfirmed: boolean;
   notes: string;
+  doctorId?: string;
+  doctorName?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface DoctorWorkingHour {
+  day: string;
+  open: string;
+  close: string;
+  closed: boolean;
+}
+
+export interface DoctorRecord {
+  doctorId: string;
+  name: string;
+  title: string;
+  specialty: string;
+  qualification: string;
+  bio: string;
+  active: boolean;
+  slotDurationMinutes: number;
+  consultationFeeNote: string;
+  services: string[];
+  categories?: string[];
+  photoUrl?: string;
+  workingHours: DoctorWorkingHour[];
+  linkedUid: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type DoctorSlotStatus = 'booked' | 'requested' | 'blocked';
+
+export interface DoctorSlotRecord {
+  slotId: string;
+  doctorId: string;
+  date: string;
+  startAt: string;
+  endAt: string;
+  status: DoctorSlotStatus;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -312,6 +356,8 @@ export interface N8nLeadIntakePayload {
   preferredDate: string;
   preferredTime: string;
   timezone: string;
+  doctorId?: string;
+  doctorName?: string;
   appointmentStatus: 'requested';
   bookingConfirmed: false;
 }

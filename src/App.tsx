@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   LayoutDashboard,
+  Stethoscope,
   Users,
   CalendarCheck,
   MessageSquare,
@@ -21,9 +22,12 @@ import { DEFAULT_BUSINESS_SETTINGS, DEFAULT_PUBLIC_SETTINGS } from './data/defau
 import { fetchIntegrationStatus } from './lib/api';
 import {
   ensureUserProfile,
+  listActiveDoctors,
   listAppointments,
   listAutomationLogs,
   listConversations,
+  listDoctors,
+  listDoctorSlots,
   listFollowups,
   listLeads,
   listTeamMembers,
@@ -33,7 +37,12 @@ import {
 import {
   auth,
   clearCachedAccessToken,
-  signInWithGoogleWorkspace,
+  mapAuthError,
+  reloadUserAndToken,
+  resendVerificationEmail,
+  sendPasswordReset,
+  signInWithEmail,
+  signUpWithEmail,
 } from './lib/firebase';
 import { generateId } from './lib/formatters';
 import { AuthGate } from './components/AuthGate';
@@ -41,7 +50,21 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExportFeaturesDocButton } from './components/ExportFeaturesDocButton';
 import { ToastContainer, type ToastItem } from './components/Toast';
 import { PublicBookingPage } from './pages/PublicBookingPage';
+import { HomePage } from './pages/clinic/HomePage';
+import { AboutPage } from './pages/clinic/AboutPage';
+import { ServicesPage } from './pages/clinic/ServicesPage';
+import { ServiceDetailPage } from './pages/clinic/ServiceDetailPage';
+import { DoctorsPage } from './pages/clinic/DoctorsPage';
+import { DentistProfilePage } from './pages/clinic/DentistProfilePage';
+import { NewPatientsPage } from './pages/clinic/NewPatientsPage';
+import { PatientResourcesPage } from './pages/clinic/PatientResourcesPage';
+import { ContactPage } from './pages/clinic/ContactPage';
+import { DentalEmergencyPage } from './pages/clinic/DentalEmergencyPage';
+import { LegalPage } from './pages/clinic/LegalPage';
+import { ClinicLayout } from './components/clinic/ClinicLayout';
+import { getClinicDisplayName, type PublicRoute } from './data/clinicContent';
 import { DashboardView } from './components/views/DashboardView';
+import { DoctorDashboardView } from './components/views/DoctorDashboardView';
 import { LeadsView } from './components/views/LeadsView';
 import { AppointmentsView } from './components/views/AppointmentsView';
 import { ConversationsView } from './components/views/ConversationsView';
@@ -54,6 +77,8 @@ import type {
   AutomationLogRecord,
   BusinessSettings,
   ConversationRecord,
+  DoctorRecord,
+  DoctorSlotRecord,
   FollowupRecord,
   IntegrationStatus,
   LeadRecord,
@@ -64,6 +89,7 @@ import type {
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'doctors', label: 'Doctor Dashboard', icon: Stethoscope },
   { id: 'leads', label: 'Leads', icon: Users },
   { id: 'appointments', label: 'Appointments', icon: CalendarCheck },
   { id: 'conversations', label: 'AI Conversations', icon: MessageSquare },
@@ -73,13 +99,35 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashb
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
-function isBookingPath(pathname: string): boolean {
-  return pathname === '/book-appointment' || pathname.startsWith('/book-appointment/');
+function resolveRoute(pathname: string): PublicRoute {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/book-appointment' || clean.startsWith('/book-appointment/')) {
+    return '/book-appointment';
+  }
+  if (clean === '/admin' || clean.startsWith('/admin/')) {
+    return '/admin';
+  }
+  if (clean === '/about') return '/about';
+  if (clean === '/services') return '/services';
+  if (clean.startsWith('/services/')) {
+    return clean as PublicRoute;
+  }
+  if (clean === '/dentists' || clean === '/doctors') return '/dentists';
+  if (clean.startsWith('/dentists/')) {
+    return clean as PublicRoute;
+  }
+  if (clean === '/new-patients') return '/new-patients';
+  if (clean === '/patient-resources') return '/patient-resources';
+  if (clean === '/contact') return '/contact';
+  if (clean === '/dental-emergency') return '/dental-emergency';
+  if (clean === '/privacy') return '/privacy';
+  if (clean === '/terms') return '/terms';
+  return '/';
 }
 
 function AppShell() {
-  const [route, setRoute] = useState<'booking' | 'dashboard'>(() =>
-    isBookingPath(window.location.pathname) ? 'booking' : 'dashboard',
+  const [route, setRoute] = useState<PublicRoute>(() =>
+    resolveRoute(window.location.pathname),
   );
   const [section, setSection] = useState<NavSection>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -87,9 +135,11 @@ function AppShell() {
 
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [emailVerified, setEmailVerified] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
 
   const [publicSettings, setPublicSettings] = useState<PublicSettings>(DEFAULT_PUBLIC_SETTINGS);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings>(DEFAULT_BUSINESS_SETTINGS);
@@ -97,6 +147,10 @@ function AppShell() {
 
   const [leads, setLeads] = useState<LeadRecord[]>([]);
   const [appointments, setAppointments] = useState<AppointmentRecord[]>([]);
+  const [activeDoctors, setActiveDoctors] = useState<DoctorRecord[]>([]);
+  const [doctors, setDoctors] = useState<DoctorRecord[]>([]);
+  const [doctorSlots, setDoctorSlots] = useState<DoctorSlotRecord[]>([]);
+  const [selectedDoctorFocusId, setSelectedDoctorFocusId] = useState<string>('all');
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
   const [followups, setFollowups] = useState<FollowupRecord[]>([]);
   const [logs, setLogs] = useState<AutomationLogRecord[]>([]);
@@ -121,34 +175,51 @@ function AppShell() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const navigateRoute = useCallback((target: 'booking' | 'dashboard') => {
-    const nextPath = target === 'booking' ? '/book-appointment' : '/';
-    if (window.location.pathname !== nextPath) {
-      window.history.pushState({}, '', nextPath);
+  const navigateRoute = useCallback((target: PublicRoute, hash?: string) => {
+    const nextUrl = hash ? `${target}#${hash}` : target;
+    if (window.location.pathname !== target || (hash && window.location.hash !== `#${hash}`)) {
+      window.history.pushState({}, '', nextUrl);
     }
     setRoute(target);
-    window.scrollTo({ top: 0 });
+    if (hash) {
+      window.setTimeout(() => {
+        const el = document.getElementById(hash);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }, 60);
+    } else {
+      window.scrollTo({ top: 0 });
+    }
   }, []);
 
   // Listen to browser back/forward
   useEffect(() => {
     const onPopState = () => {
-      setRoute(isBookingPath(window.location.pathname) ? 'booking' : 'dashboard');
+      setRoute(resolveRoute(window.location.pathname));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Public settings & server integration status (non-PII, safe before sign-in)
+  // Public settings, active doctors & server integration status (non-PII, safe before sign-in)
   useEffect(() => {
     void loadPublicSettings().then(setPublicSettings);
+    void listActiveDoctors().then(setActiveDoctors).catch(() => {});
     void fetchIntegrationStatus().then(setIntegrationStatus).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (route === '/book-appointment') {
+      void listActiveDoctors().then(setActiveDoctors).catch(() => {});
+    }
+  }, [route]);
 
   // Auth listener
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
+      setEmailVerified(Boolean(user?.emailVerified));
       setAuthReady(true);
       if (!user) {
         clearCachedAccessToken();
@@ -165,7 +236,7 @@ function AppShell() {
       const profile = await ensureUserProfile(auth.currentUser);
       setUserProfile(profile);
 
-      const [pub, biz, status, leadRows, apptRows, convRows, flwRows, logRows] =
+      const [pub, biz, status, leadRows, apptRows, convRows, flwRows, logRows, docRows, slotRows] =
         await Promise.all([
           loadPublicSettings(),
           loadBusinessSettings().catch(() => DEFAULT_BUSINESS_SETTINGS),
@@ -175,6 +246,8 @@ function AppShell() {
           listConversations().catch(() => []),
           listFollowups().catch(() => []),
           listAutomationLogs().catch(() => []),
+          listDoctors().catch(() => []),
+          listDoctorSlots().catch(() => []),
         ]);
 
       setPublicSettings(pub);
@@ -185,6 +258,9 @@ function AppShell() {
       setConversations(convRows);
       setFollowups(flwRows);
       setLogs(logRows);
+      setDoctors(docRows);
+      setActiveDoctors(docRows.filter((d) => d.active));
+      setDoctorSlots(slotRows);
 
       if (profile.role === 'admin') {
         const members = await listTeamMembers().catch(() => [profile]);
@@ -204,18 +280,86 @@ function AppShell() {
   }, [pushToast]);
 
   useEffect(() => {
-    if (authReady && firebaseUser && route === 'dashboard') {
+    if (authReady && firebaseUser && emailVerified && route === '/admin') {
       void refreshAllData();
     }
-  }, [authReady, firebaseUser, route, refreshAllData]);
+  }, [authReady, firebaseUser, emailVerified, route, refreshAllData]);
 
-  async function handleSignIn() {
+  async function handleEmailSignIn(email: string, password: string) {
     setSigningIn(true);
     setAuthError('');
+    setAuthNotice('');
     try {
-      await signInWithGoogleWorkspace();
+      const user = await signInWithEmail(email, password);
+      setFirebaseUser(user);
+      setEmailVerified(user.emailVerified);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      setAuthError(mapAuthError(err));
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function handleEmailSignUp(name: string, email: string, password: string) {
+    setSigningIn(true);
+    setAuthError('');
+    setAuthNotice('');
+    try {
+      const user = await signUpWithEmail(name, email, password);
+      setFirebaseUser(user);
+      setEmailVerified(user.emailVerified);
+      setAuthNotice('Verification email sent. Please check your inbox and spam folder.');
+    } catch (err) {
+      setAuthError(mapAuthError(err));
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function handleResetPassword(email: string) {
+    setSigningIn(true);
+    setAuthError('');
+    setAuthNotice('');
+    try {
+      await sendPasswordReset(email);
+      setAuthNotice('Password reset link sent. Please check your email inbox.');
+    } catch (err) {
+      setAuthError(mapAuthError(err));
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function handleResendVerification() {
+    if (!firebaseUser) return;
+    setSigningIn(true);
+    setAuthError('');
+    setAuthNotice('');
+    try {
+      await resendVerificationEmail(firebaseUser);
+      setAuthNotice('Verification email sent again. Please check your inbox.');
+    } catch (err) {
+      setAuthError(mapAuthError(err));
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function handleCheckVerified() {
+    if (!firebaseUser) return;
+    setSigningIn(true);
+    setAuthError('');
+    setAuthNotice('');
+    try {
+      const verified = await reloadUserAndToken(firebaseUser);
+      setEmailVerified(verified);
+      if (!verified) {
+        setAuthError(
+          'Your email is not verified yet. Please click the link sent to your inbox and try again.',
+        );
+      }
+    } catch (err) {
+      setAuthError(mapAuthError(err));
     } finally {
       setSigningIn(false);
     }
@@ -224,8 +368,13 @@ function AppShell() {
   async function handleSignOut() {
     clearCachedAccessToken();
     await signOut(auth);
+    setEmailVerified(false);
+    setAuthError('');
+    setAuthNotice('');
     setLeads([]);
     setAppointments([]);
+    setDoctors([]);
+    setDoctorSlots([]);
     setConversations([]);
     setFollowups([]);
     setLogs([]);
@@ -233,37 +382,106 @@ function AppShell() {
   }
 
   // Public Booking Page (no auth required)
-  if (route === 'booking') {
+  if (route === '/book-appointment') {
     return (
       <>
         <PublicBookingPage
           publicSettings={publicSettings}
+          doctors={activeDoctors}
           n8nMode={businessSettings.n8nMode}
-          onNavigateDashboard={() => navigateRoute('dashboard')}
+          onNavigateDashboard={() => navigateRoute('/admin')}
+          onNavigate={navigateRoute}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
     );
   }
 
-  // Auth loading
+  // Public Dental Clinic Website Pages (no auth required)
+  if (route !== '/admin') {
+    const clinicName = getClinicDisplayName(publicSettings.businessName);
+    const serviceSlug = route.startsWith('/services/')
+      ? route.slice('/services/'.length)
+      : '';
+    const dentistId = route.startsWith('/dentists/')
+      ? route.slice('/dentists/'.length)
+      : '';
+
+    return (
+      <>
+        <ClinicLayout
+          currentRoute={route}
+          publicSettings={publicSettings}
+          onNavigate={navigateRoute}
+        >
+          {route === '/' ? (
+            <HomePage publicSettings={publicSettings} onNavigate={navigateRoute} />
+          ) : null}
+          {route === '/about' ? <AboutPage onNavigate={navigateRoute} /> : null}
+          {route === '/services' ? (
+            <ServicesPage publicSettings={publicSettings} onNavigate={navigateRoute} />
+          ) : null}
+          {serviceSlug ? (
+            <ServiceDetailPage slug={serviceSlug} onNavigate={navigateRoute} />
+          ) : null}
+          {route === '/dentists' ? <DoctorsPage onNavigate={navigateRoute} /> : null}
+          {dentistId ? (
+            <DentistProfilePage id={dentistId} onNavigate={navigateRoute} />
+          ) : null}
+          {route === '/new-patients' ? (
+            <NewPatientsPage onNavigate={navigateRoute} />
+          ) : null}
+          {route === '/patient-resources' ? (
+            <PatientResourcesPage onNavigate={navigateRoute} />
+          ) : null}
+          {route === '/contact' ? (
+            <ContactPage publicSettings={publicSettings} onNavigate={navigateRoute} />
+          ) : null}
+          {route === '/dental-emergency' ? (
+            <DentalEmergencyPage onNavigate={navigateRoute} />
+          ) : null}
+          {route === '/privacy' ? (
+            <LegalPage type="privacy" clinicName={clinicName} onNavigate={navigateRoute} />
+          ) : null}
+          {route === '/terms' ? (
+            <LegalPage type="terms" clinicName={clinicName} onNavigate={navigateRoute} />
+          ) : null}
+        </ClinicLayout>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  // Auth loading for /admin
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-sm text-slate-500">
+      <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center text-sm text-[#596B70]">
         Loading Meridian Desk…
       </div>
     );
   }
 
-  // Sign-in gate for admin dashboard
-  if (!firebaseUser) {
+  // Sign-in or email verification gate for /admin dashboard
+  if (!firebaseUser || !emailVerified) {
     return (
       <>
         <AuthGate
           signingIn={signingIn}
           error={authError}
-          onSignIn={() => void handleSignIn()}
-          onOpenBookingPage={() => navigateRoute('booking')}
+          notice={authNotice}
+          unverifiedEmail={firebaseUser && !emailVerified ? firebaseUser.email : null}
+          onSignIn={handleEmailSignIn}
+          onSignUp={handleEmailSignUp}
+          onResetPassword={handleResetPassword}
+          onResendVerification={handleResendVerification}
+          onCheckVerified={handleCheckVerified}
+          onSignOut={handleSignOut}
+          onClearMessages={() => {
+            setAuthError('');
+            setAuthNotice('');
+          }}
+          onOpenBookingPage={() => navigateRoute('/book-appointment')}
+          onOpenHome={() => navigateRoute('/')}
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
@@ -410,7 +628,7 @@ function AppShell() {
             </button>
             <button
               type="button"
-              onClick={() => navigateRoute('booking')}
+              onClick={() => navigateRoute('/book-appointment')}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
             >
               Booking Page
@@ -424,11 +642,16 @@ function AppShell() {
             <DashboardView
               leads={leads}
               appointments={appointments}
+              doctors={doctors}
               followups={followups}
               logs={logs}
               loading={dataLoading && leads.length === 0}
               onNavigate={setSection}
-              onOpenBookingPage={() => navigateRoute('booking')}
+              onSelectDoctor={(doctorId) => {
+                setSelectedDoctorFocusId(doctorId);
+                setSection('doctors');
+              }}
+              onOpenBookingPage={() => navigateRoute('/book-appointment')}
               onAddLeadClick={() => {
                 setSection('leads');
                 setShowAddLeadSignal((n) => n + 1);
@@ -436,10 +659,28 @@ function AppShell() {
             />
           ) : null}
 
+          {section === 'doctors' ? (
+            <DoctorDashboardView
+              key={selectedDoctorFocusId}
+              doctors={doctors}
+              doctorSlots={doctorSlots}
+              leads={leads}
+              appointments={appointments}
+              publicSettings={publicSettings}
+              teamMembers={teamMembers}
+              currentUserUid={firebaseUser.uid}
+              userRole={userRole}
+              initialDoctorId={selectedDoctorFocusId}
+              onRefresh={refreshAllData}
+              onToast={pushToast}
+            />
+          ) : null}
+
           {section === 'leads' ? (
             <LeadsView
               leads={leads}
               appointments={appointments}
+              doctors={doctors}
               publicSettings={publicSettings}
               n8nMode={businessSettings.n8nMode}
               userRole={userRole}
@@ -452,6 +693,7 @@ function AppShell() {
           {section === 'appointments' ? (
             <AppointmentsView
               appointments={appointments}
+              doctors={doctors}
               userRole={userRole}
               calendarConnected={Boolean(integrationStatus?.calendarBookConfigured)}
               onRefresh={refreshAllData}

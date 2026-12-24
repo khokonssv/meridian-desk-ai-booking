@@ -16,6 +16,7 @@ import { formatDateTime, formatIsoDateDisplay, isSameLocalDay, toMillis } from '
 import type {
   AppointmentRecord,
   AutomationLogRecord,
+  DoctorRecord,
   FollowupRecord,
   LeadRecord,
   NavSection,
@@ -24,10 +25,12 @@ import type {
 interface Props {
   leads: LeadRecord[];
   appointments: AppointmentRecord[];
+  doctors: DoctorRecord[];
   followups: FollowupRecord[];
   logs: AutomationLogRecord[];
   loading: boolean;
   onNavigate: (section: NavSection) => void;
+  onSelectDoctor?: (doctorId: string) => void;
   onOpenBookingPage: () => void;
   onAddLeadClick: () => void;
 }
@@ -35,10 +38,12 @@ interface Props {
 export function DashboardView({
   leads,
   appointments,
+  doctors,
   followups,
   logs,
   loading,
   onNavigate,
+  onSelectDoctor,
   onOpenBookingPage,
   onAddLeadClick,
 }: Props) {
@@ -257,6 +262,7 @@ export function DashboardView({
                 <tr className="border-b border-slate-200 text-xs text-slate-500">
                   <th className="py-2.5 px-5 font-medium">Name</th>
                   <th className="py-2.5 px-4 font-medium">Service</th>
+                  <th className="py-2.5 px-4 font-medium">Doctor</th>
                   <th className="py-2.5 px-4 font-medium">Status</th>
                   <th className="py-2.5 px-4 font-medium">CRM Sync</th>
                   <th className="py-2.5 px-5 font-medium text-right">Created</th>
@@ -265,7 +271,7 @@ export function DashboardView({
               <tbody className="divide-y divide-slate-100 text-sm">
                 {recentLeads.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-8 text-center text-xs text-slate-500">
+                    <td colSpan={6} className="py-8 text-center text-xs text-slate-500">
                       No leads recorded yet.
                     </td>
                   </tr>
@@ -277,6 +283,9 @@ export function DashboardView({
                         <p className="text-xs text-slate-500">{lead.email}</p>
                       </td>
                       <td className="py-3 px-4 text-slate-700">{lead.service}</td>
+                      <td className="py-3 px-4 text-xs text-slate-600">
+                        {lead.doctorName || '—'}
+                      </td>
                       <td className="py-3 px-4">
                         <StatusLabel status={lead.status} />
                       </td>
@@ -317,6 +326,9 @@ export function DashboardView({
                       <p className="text-xs text-slate-500 mt-0.5">
                         {appt.service} · {formatIsoDateDisplay(appt.preferredDate)} · {appt.preferredTime}
                       </p>
+                      {appt.doctorName ? (
+                        <p className="text-[11px] text-blue-700 mt-0.5">{appt.doctorName}</p>
+                      ) : null}
                     </div>
                     <StatusLabel status={appt.status} />
                   </div>
@@ -355,6 +367,88 @@ export function DashboardView({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Connected Doctor Dashboard Summary */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">Doctors &amp; Assigned Patients</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Connected directly to online booking availability and patient transfers
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('doctors')}
+            className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline cursor-pointer"
+          >
+            Open Doctor Dashboard <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        {doctors.length === 0 ? (
+          <div className="p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-xs text-slate-600">
+              No doctors configured yet. Add doctors and working hours in Doctor Dashboard so
+              patients can select a doctor during booking.
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('doctors')}
+              className="px-3.5 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Configure Doctors
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-100">
+            {doctors.map((doc) => {
+              const docAppts = appointments.filter((a) => a.doctorId === doc.doctorId);
+              const pendingCount = docAppts.filter((a) =>
+                ['Requested', 'Pending Confirmation', 'Rescheduled'].includes(a.status),
+              ).length;
+              const confirmedCount = docAppts.filter(
+                (a) => a.status === 'Confirmed' && a.bookingConfirmed,
+              ).length;
+              const leadCount = leads.filter((l) => l.doctorId === doc.doctorId).length;
+              return (
+                <button
+                  key={doc.doctorId}
+                  type="button"
+                  onClick={() => {
+                    if (onSelectDoctor) {
+                      onSelectDoctor(doc.doctorId);
+                    } else {
+                      onNavigate('doctors');
+                    }
+                  }}
+                  className="p-5 text-left hover:bg-slate-50 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate">{doc.name}</p>
+                      <p className="text-xs text-slate-500 truncate">{doc.specialty}</p>
+                    </div>
+                    <span
+                      className={`text-[11px] font-medium shrink-0 ${
+                        doc.active ? 'text-emerald-700' : 'text-slate-400'
+                      }`}
+                    >
+                      {doc.active ? 'Active' : 'Paused'}
+                    </span>
+                  </div>
+                  <div className="mt-3 flex items-center gap-3 text-xs text-slate-600 tabular-nums">
+                    <span>{leadCount} leads</span>
+                    <span>·</span>
+                    <span>{pendingCount} pending</span>
+                    <span>·</span>
+                    <span>{confirmedCount} confirmed</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

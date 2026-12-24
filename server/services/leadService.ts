@@ -24,6 +24,8 @@ export const leadIntakeSchema = z.object({
   preferredDate: z.string().trim().max(20).default(''),
   preferredTime: z.string().trim().max(30).default(''),
   timezone: z.string().trim().max(80).default('America/New_York'),
+  doctorId: z.string().trim().max(128).optional().default(''),
+  doctorName: z.string().trim().max(120).optional().default(''),
   mode: z.enum(['production', 'test']).default('production'),
   skipDuplicateCheck: z.boolean().optional().default(false),
 });
@@ -81,6 +83,8 @@ export async function submitLeadIntake(data: z.infer<typeof leadIntakeSchema>) {
     preferredDate: data.preferredDate,
     preferredTime: data.preferredTime,
     timezone: data.timezone,
+    ...(data.doctorId ? { doctorId: data.doctorId } : {}),
+    ...(data.doctorName ? { doctorName: data.doctorName } : {}),
     appointmentStatus: 'requested' as const,
     bookingConfirmed: false as const,
   };

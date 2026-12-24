@@ -19,6 +19,8 @@ export const appointmentBookSchema = z.object({
   endAt: z.string().datetime({ offset: true }),
   timezone: z.string().trim().min(1).max(80).default('America/New_York'),
   source: z.string().trim().min(1).max(60).default('website'),
+  doctorId: z.string().trim().max(128).optional().default(''),
+  doctorName: z.string().trim().max(120).optional().default(''),
 });
 
 // Prevent duplicate booking mutations for the same lead + slot within 2 minutes
@@ -76,6 +78,8 @@ export async function bookAppointment(input: z.infer<typeof appointmentBookSchem
         endAt: input.endAt,
         timezone: input.timezone,
         source: input.source,
+        ...(input.doctorId ? { doctorId: input.doctorId } : {}),
+        ...(input.doctorName ? { doctorName: input.doctorName } : {}),
       },
       {
         timeoutMs: 20_000,

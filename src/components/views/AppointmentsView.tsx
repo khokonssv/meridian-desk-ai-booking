@@ -2,14 +2,17 @@ import { useMemo, useState } from 'react';
 import { Search, List, CalendarDays, X, Loader2, Trash2, ExternalLink, CalendarCheck } from 'lucide-react';
 import { bookAppointmentViaN8n, stopFollowupViaN8n } from '../../lib/api';
 import {
+  createDoctorSlot,
   deleteAppointment,
+  deleteDoctorSlot,
   recordAutomationLog,
   updateAppointment,
   updateLead,
 } from '../../lib/dataService';
+import { buildDeterministicSlotId } from '../../lib/doctorAvailability';
 import { buildSlotIsoRange, formatDateTime, formatIsoDateDisplay, generateId } from '../../lib/formatters';
 import { StatusLabel } from '../StatusLabel';
-import type { AppointmentRecord, AppointmentStatus, UserRole } from '../../types';
+import type { AppointmentRecord, AppointmentStatus, DoctorRecord, UserRole } from '../../types';
 
 const APPT_STATUSES: AppointmentStatus[] = [
   'Requested',
@@ -21,6 +24,7 @@ const APPT_STATUSES: AppointmentStatus[] = [
 
 interface Props {
   appointments: AppointmentRecord[];
+  doctors: DoctorRecord[];
   userRole: UserRole;
   calendarConnected: boolean;
   onRefresh: () => Promise<void>;
@@ -29,6 +33,7 @@ interface Props {
 
 export function AppointmentsView({
   appointments,
+  doctors,
   userRole,
   calendarConnected,
   onRefresh,
@@ -39,6 +44,7 @@ export function AppointmentsView({
   const [statusFilter, setStatusFilter] = useState<'All' | AppointmentStatus>('All');
   const [selected, setSelected] = useState<AppointmentRecord | null>(null);
   const [editStatus, setEditStatus] = useState<AppointmentStatus>('Requested');
+  const [editDoctorId, setEditDoctorId] = useState('');
   const [editEventId, setEditEventId] = useState('');
   const [editEventUrl, setEditEventUrl] = useState('');
   const [editNotes, setEditNotes] = useState('');
@@ -59,7 +65,8 @@ export function AppointmentsView({
         a.fullName.toLowerCase().includes(q) ||
         a.email.toLowerCase().includes(q) ||
         a.service.toLowerCase().includes(q) ||
-        a.appointmentId.toLowerCase().includes(q)
+        a.appointmentId.toLowerCase().includes(q) ||
+        (a.doctorName || '').toLowerCase().includes(q)
       );
     });
   }, [appointments, search, statusFilter]);
@@ -67,6 +74,7 @@ export function AppointmentsView({
   function openDetail(appt: AppointmentRecord) {
     setSelected(appt);
     setEditStatus(appt.status);
+    setEditDoctorId(appt.doctorId || '');
     setEditEventId(appt.calendarEventId || '');
     setEditEventUrl(appt.calendarEventUrl || '');
     setEditNotes(appt.notes || '');
@@ -85,6 +93,7 @@ export function AppointmentsView({
     }
 
     setBooking(true);
+    const assignedDoc = doctors.find((d) => d.doctorId === (editDoctorId || selected.doctorId));
     try {
       const res = await bookAppointmentViaN8n({
         leadId: selected.leadId,
@@ -97,6 +106,8 @@ export function AppointmentsView({
         endAt: range.endAt,
         timezone: selected.timezone || 'America/New_York',
         source: 'dashboard',
+        doctorId: assignedDoc?.doctorId || '',
+        doctorName: assignedDoc?.name || '',
       });
 
       await recordAutomationLog({
@@ -125,12 +136,31 @@ export function AppointmentsView({
           startAt: range.startAt,
           endAt: range.endAt,
           notes: editNotes.trim(),
+          doctorId: assignedDoc?.doctorId || '',
+          doctorName: assignedDoc?.name || '',
         });
         await updateLead(selected.leadId, {
           status: 'Booked',
           followUpOptOut: true,
           followupQueueStatus: 'stopped',
+          doctorId: assignedDoc?.doctorId || '',
+          doctorName: assignedDoc?.name || '',
         });
+        if (assignedDoc && selected.preferredDate && selected.preferredTime) {
+          const slotId = buildDeterministicSlotId(
+            assignedDoc.doctorId,
+            selected.preferredDate,
+            selected.preferredTime,
+          );
+          await createDoctorSlot({
+            slotId,
+            doctorId: assignedDoc.doctorId,
+            date: selected.preferredDate,
+            startAt: range.startAt,
+            endAt: range.endAt,
+            status: 'booked',
+          }).catch(() => null);
+        }
         await stopFollowupViaN8n({ leadId: selected.leadId, optedOut: true }).catch(() => null);
         onToast('success', 'Appointment confirmed', res.message);
         setSelected(null);
@@ -158,6 +188,7 @@ export function AppointmentsView({
 
     setSaving(true);
     try {
+      const assignedDoc = doctors.find((d) => d.doctorId === editDoctorId);
       const confirmed = editStatus === 'Confirmed' && editEventId.trim().length > 0;
       await updateAppointment(selected.appointmentId, {
         status: editStatus,
@@ -165,7 +196,16 @@ export function AppointmentsView({
         calendarEventUrl: editEventUrl.trim(),
         bookingConfirmed: confirmed,
         notes: editNotes.trim(),
+        doctorId: assignedDoc?.doctorId || '',
+        doctorName: assignedDoc?.name || '',
       });
+
+      if ((assignedDoc?.doctorId || '') !== (selected.doctorId || '')) {
+        await updateLead(selected.leadId, {
+          doctorId: assignedDoc?.doctorId || '',
+          doctorName: assignedDoc?.name || '',
+        }).catch(() => null);
+      }
 
       if (confirmed) {
         await updateLead(selected.leadId, {
@@ -174,6 +214,15 @@ export function AppointmentsView({
           followupQueueStatus: 'stopped',
         });
         await stopFollowupViaN8n({ leadId: selected.leadId, optedOut: true }).catch(() => null);
+      }
+
+      if (editStatus === 'Cancelled' && selected.doctorId && selected.preferredDate && selected.preferredTime) {
+        const slotId = buildDeterministicSlotId(
+          selected.doctorId,
+          selected.preferredDate,
+          selected.preferredTime,
+        );
+        await deleteDoctorSlot(slotId).catch(() => null);
       }
 
       onToast('success', 'Appointment updated');
@@ -276,6 +325,7 @@ export function AppointmentsView({
                 <tr className="border-b border-slate-200 text-xs text-slate-500">
                   <th className="py-3 px-5 font-medium">Customer</th>
                   <th className="py-3 px-4 font-medium">Service</th>
+                  <th className="py-3 px-4 font-medium">Doctor</th>
                   <th className="py-3 px-4 font-medium">Date / Time</th>
                   <th className="py-3 px-4 font-medium">Status</th>
                   <th className="py-3 px-4 font-medium">Calendar Event</th>
@@ -285,7 +335,7 @@ export function AppointmentsView({
               <tbody className="divide-y divide-slate-100 text-sm">
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-12 text-center text-sm text-slate-500">
+                    <td colSpan={7} className="py-12 text-center text-sm text-slate-500">
                       No matching appointments found.
                     </td>
                   </tr>
@@ -304,6 +354,9 @@ export function AppointmentsView({
                         </p>
                       </td>
                       <td className="py-3 px-4 text-slate-700">{appt.service}</td>
+                      <td className="py-3 px-4 text-xs text-slate-700">
+                        {appt.doctorName || <span className="text-slate-400">Unassigned</span>}
+                      </td>
                       <td className="py-3 px-4 text-xs text-slate-700 tabular-nums whitespace-nowrap">
                         {formatIsoDateDisplay(appt.preferredDate)} · {appt.preferredTime}
                       </td>
@@ -438,6 +491,24 @@ export function AppointmentsView({
             ) : null}
 
             <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Assigned Doctor
+                </label>
+                <select
+                  value={editDoctorId}
+                  onChange={(e) => setEditDoctorId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="">Unassigned</option>
+                  {doctors.map((d) => (
+                    <option key={d.doctorId} value={d.doctorId}>
+                      {d.name} ({d.specialty})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Appointment Status

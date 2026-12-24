@@ -2,20 +2,48 @@
 
 @theme {
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-editorial: "DM Serif Display", Georgia, Cambria, "Times New Roman", serif;
   --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-clinic-teal: #164E52;
+  --color-clinic-forest: #103B3E;
+  --color-clinic-sage: #DCEAE3;
+  --color-clinic-ivory: #FAF9F5;
+  --color-clinic-gold: #C4A46B;
+  --color-clinic-slate: #596B70;
+  --color-clinic-border: #E4E9E5;
 }
 
 @layer base {
   body {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: #FAF9F5;
+    color: #103B3E;
   }
 
   h1, h2, h3, h4, h5, h6 {
     font-family: var(--font-display);
   }
+}
+
+.clinic-scope {
+  font-family: var(--font-sans);
+  background-color: #FAF9F5;
+  color: #103B3E;
+}
+
+.clinic-scope h1,
+.clinic-scope h2,
+.clinic-scope h3,
+.clinic-scope .font-editorial {
+  font-family: var(--font-editorial);
+  font-weight: 400;
+}
+
+.font-editorial {
+  font-family: var(--font-editorial);
+  font-weight: 400;
 }
 
 .tabular-nums {
@@ -29,4 +57,13 @@
 .font-mono-data {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

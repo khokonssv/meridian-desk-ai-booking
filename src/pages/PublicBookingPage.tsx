@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import {
   CheckCircle2,
   AlertCircle,
@@ -9,6 +9,7 @@ import {
   ChevronRight,
   ExternalLink,
   Search,
+  Stethoscope,
 } from 'lucide-react';
 import { PREFERRED_TIME_SLOTS, TIMEZONE_OPTIONS } from '../data/defaultConfig';
 import {
@@ -18,7 +19,14 @@ import {
   stopFollowupViaN8n,
   submitLeadToN8n,
 } from '../lib/api';
-import { persistPublicIntakeBatch } from '../lib/dataService';
+import { listPublicDoctorSlots, persistPublicIntakeBatch } from '../lib/dataService';
+import {
+  checkDoctorLocalAvailability,
+  computeDoctorTimeSlots,
+  getDoctorCategories,
+  getServiceCategory,
+  type DoctorLocalAvailabilityResult,
+} from '../lib/doctorAvailability';
 import {
   buildSlotIsoRange,
   generateId,
@@ -26,9 +34,12 @@ import {
   isValidEmail,
   parseDurationMinutes,
 } from '../lib/formatters';
+import { getDoctorInitials } from '../lib/imageUtils';
 import type {
   AppointmentBookResponse,
   AvailabilityResponse,
+  DoctorRecord,
+  DoctorSlotRecord,
   FollowupQueueResponse,
   FollowupStopResponse,
   N8nLeadIntakeResponse,
@@ -36,18 +47,42 @@ import type {
   WebhookMode,
 } from '../types';
 import { PublicAiAssistant, type AssistantSyncPayload } from '../components/PublicAiAssistant';
+import { ClinicLayout } from '../components/clinic/ClinicLayout';
+import { FaqAccordion } from '../components/clinic/ClinicPrimitives';
+import {
+  DENTAL_SERVICE_CATALOG,
+  type DentalServiceTemplate,
+  type PublicRoute,
+} from '../data/clinicContent';
+
+const SERVICE_CATEGORIES: Array<DentalServiceTemplate['category']> = [
+  'Preventive & General',
+  'Cosmetic',
+  'Restorative',
+  'Specialty & Urgent',
+];
+
+const OTHER_CATEGORY_LABEL = 'Other Services';
 
 interface Props {
   publicSettings: PublicSettings;
+  doctors?: DoctorRecord[];
   n8nMode: WebhookMode;
   onNavigateDashboard: () => void;
+  onNavigate?: (route: PublicRoute, hash?: string) => void;
 }
 
-export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard }: Props) {
+export function PublicBookingPage({
+  publicSettings,
+  doctors = [],
+  n8nMode,
+  onNavigateDashboard,
+  onNavigate,
+}: Props) {
   const formRef = useRef<HTMLDivElement>(null);
-  const [selectedService, setSelectedService] = useState(
-    publicSettings.services[0]?.name || 'Consultation',
-  );
+  const availReqIdRef = useRef(0);
+  const [selectedCategory, setSelectedCategory] = useState<string>('');
+  const [selectedService, setSelectedService] = useState<string>('');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
@@ -63,6 +98,12 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
     calendarEventUrl: string;
   } | null>(null);
 
+  const [selectedDoctorId, setSelectedDoctorId] = useState('');
+  const [doctorSlots, setDoctorSlots] = useState<DoctorSlotRecord[]>([]);
+  const [loadingDoctorSlots, setLoadingDoctorSlots] = useState(false);
+  const [doctorLocalStatus, setDoctorLocalStatus] =
+    useState<DoctorLocalAvailabilityResult | null>(null);
+
   const [checkingAvailability, setCheckingAvailability] = useState(false);
   const [availability, setAvailability] = useState<AvailabilityResponse | null>(null);
   const [availabilityError, setAvailabilityError] = useState('');
@@ -75,6 +116,7 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
 
   const [result, setResult] = useState<{
     leadId: string;
+    doctorName: string;
     webhook: N8nLeadIntakeResponse;
     booking: AppointmentBookResponse | null;
     followupQueue: FollowupQueueResponse | null;
@@ -83,11 +125,152 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
     firestoreError?: string;
   } | null>(null);
 
+  const serviceOptions = useMemo(() => {
+    const configuredByName = new Map(
+      publicSettings.services.map((s) => [s.name.toLowerCase(), s]),
+    );
+    const catalogItems = DENTAL_SERVICE_CATALOG.map((item) => {
+      const configured = configuredByName.get(item.title.toLowerCase());
+      return {
+        id: configured?.id || item.slug,
+        name: configured?.name || item.title,
+        category: item.category as string,
+        description: configured?.description || item.shortDescription,
+        duration: configured?.duration || '60 min',
+        priceLabel: configured?.priceLabel || '',
+      };
+    });
+    const catalogNames = new Set(catalogItems.map((i) => i.name.toLowerCase()));
+    const customItems = publicSettings.services
+      .filter((s) => !catalogNames.has(s.name.toLowerCase()))
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        category: OTHER_CATEGORY_LABEL,
+        description: s.description,
+        duration: s.duration || '60 min',
+        priceLabel: s.priceLabel || '',
+      }));
+    return [...catalogItems, ...customItems];
+  }, [publicSettings.services]);
+
+  const availableCategories = useMemo(() => {
+    const hasOther = serviceOptions.some((s) => s.category === OTHER_CATEGORY_LABEL);
+    return hasOther ? [...SERVICE_CATEGORIES, OTHER_CATEGORY_LABEL] : [...SERVICE_CATEGORIES];
+  }, [serviceOptions]);
+
+  const filteredServices = useMemo(() => {
+    if (!selectedCategory) return [];
+    if (selectedCategory === 'All') return serviceOptions;
+    return serviceOptions.filter((s) => s.category === selectedCategory);
+  }, [serviceOptions, selectedCategory]);
+
+  const activeServiceOption = useMemo(() => {
+    if (!selectedService) return null;
+    return (
+      serviceOptions.find((s) => s.name.toLowerCase() === selectedService.toLowerCase()) || null
+    );
+  }, [serviceOptions, selectedService]);
+
   const activeServiceObj = publicSettings.services.find((s) => s.name === selectedService);
-  const durationMinutes = parseDurationMinutes(activeServiceObj?.duration || '60 min');
+  const serviceDurationMinutes = parseDurationMinutes(
+    activeServiceObj?.duration || activeServiceOption?.duration || '60 min',
+  );
+  const selectedDoctor = useMemo(
+    () => doctors.find((d) => d.doctorId === selectedDoctorId) || null,
+    [doctors, selectedDoctorId],
+  );
+  const durationMinutes = selectedDoctor?.slotDurationMinutes || serviceDurationMinutes;
+
+  const activeDoctorCategory = useMemo(() => {
+    if (!selectedCategory) return '';
+    if (selectedCategory !== 'All' && selectedCategory !== OTHER_CATEGORY_LABEL) {
+      return selectedCategory;
+    }
+    if (activeServiceOption?.category && activeServiceOption.category !== OTHER_CATEGORY_LABEL) {
+      return activeServiceOption.category;
+    }
+    return '';
+  }, [selectedCategory, activeServiceOption]);
+
+  const matchingDoctors = useMemo(() => {
+    if (doctors.length === 0 || !selectedCategory || !selectedService) return [];
+    const targetServiceLower = selectedService.trim().toLowerCase();
+
+    if (activeDoctorCategory) {
+      return doctors.filter((d) => {
+        const docCategories = getDoctorCategories(d);
+        const inCategory = docCategories.some((c) => c === activeDoctorCategory);
+        if (!inCategory) return false;
+
+        const docServices = (d.services || []).map((s) => s.trim()).filter(Boolean);
+        const docServicesInCategory = docServices.filter(
+          (s) => getServiceCategory(s) === activeDoctorCategory,
+        );
+        if (docServicesInCategory.length > 0) {
+          return docServicesInCategory.some((s) => s.toLowerCase() === targetServiceLower);
+        }
+        return true;
+      });
+    }
+
+    if (selectedCategory === OTHER_CATEGORY_LABEL) {
+      return doctors.filter((d) =>
+        (d.services || []).some((s) => s.trim().toLowerCase() === targetServiceLower),
+      );
+    }
+
+    return doctors;
+  }, [doctors, activeDoctorCategory, selectedCategory, selectedService]);
+
+  // Clear selected doctor if changing category/service excludes them
+  useEffect(() => {
+    if (selectedDoctorId && !matchingDoctors.some((d) => d.doctorId === selectedDoctorId)) {
+      setSelectedDoctorId('');
+      setDoctorSlots([]);
+      availReqIdRef.current += 1;
+      setAvailability(null);
+      setDoctorLocalStatus(null);
+      setAvailabilityError('');
+      setConflictMessage('');
+    }
+  }, [matchingDoctors, selectedDoctorId]);
+
+  const doctorDaySlots = useMemo(() => {
+    if (!selectedDoctor || !preferredDate) return [];
+    return computeDoctorTimeSlots(
+      selectedDoctor,
+      preferredDate,
+      timezone,
+      doctorSlots,
+      durationMinutes,
+    );
+  }, [selectedDoctor, preferredDate, timezone, doctorSlots, durationMinutes]);
+
+  // Fetch non-PII occupied slots for the selected doctor whenever doctor changes
+  useEffect(() => {
+    let active = true;
+    if (!selectedDoctorId) {
+      setDoctorSlots([]);
+      return;
+    }
+    setLoadingDoctorSlots(true);
+    void listPublicDoctorSlots(selectedDoctorId)
+      .then((rows) => {
+        if (active) setDoctorSlots(rows);
+      })
+      .finally(() => {
+        if (active) setLoadingDoctorSlots(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedDoctorId]);
 
   function clearAvailability() {
+    availReqIdRef.current += 1;
     setAvailability(null);
+    setDoctorLocalStatus(null);
     setAvailabilityError('');
     setConflictMessage('');
   }
@@ -99,48 +282,129 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
     if (!phone.trim() || phone.trim().length < 7) {
       nextErrors.phone = 'Enter a phone number so our team can reach you.';
     }
-    if (!selectedService) nextErrors.service = 'Select a service.';
+    if (!selectedCategory) {
+      nextErrors.service = 'Please select a dental care category.';
+    } else if (!selectedService) {
+      nextErrors.service = 'Please select a treatment.';
+    }
+    if (doctors.length > 0) {
+      if (!selectedCategory) {
+        nextErrors.doctor = 'Select a dental care category first to see available dentists.';
+      } else if (matchingDoctors.length === 0) {
+        nextErrors.doctor = activeDoctorCategory
+          ? `No dentists are currently available for ${selectedService} (${activeDoctorCategory}). Please choose another treatment or category.`
+          : 'No dentists are currently available for this treatment.';
+      } else if (!selectedDoctorId) {
+        nextErrors.doctor = 'Please choose your dentist.';
+      }
+    }
     if (!preferredDate) nextErrors.preferredDate = 'Choose a preferred date.';
     if (!preferredTime) nextErrors.preferredTime = 'Choose a preferred time.';
     setErrors(nextErrors);
     return Object.keys(nextErrors).length === 0;
   }
 
+  const runAvailabilityCheck = useCallback(
+    async (options?: { requireDateError?: boolean }) => {
+      if (!preferredDate || !preferredTime) {
+        if (options?.requireDateError) {
+          setErrors((prev) => ({
+            ...prev,
+            preferredDate: !preferredDate ? 'Choose a date first.' : '',
+          }));
+        }
+        return;
+      }
+
+      const reqId = ++availReqIdRef.current;
+      setAvailability(null);
+      setAvailabilityError('');
+      setConflictMessage('');
+
+      // 1. Automatic doctor schedule & slot occupancy check (zero PII)
+      if (selectedDoctor) {
+        const localCheck = checkDoctorLocalAvailability({
+          doctor: selectedDoctor,
+          date: preferredDate,
+          time: preferredTime,
+          timezone,
+          durationMinutes,
+          slots: doctorSlots,
+        });
+        setDoctorLocalStatus(localCheck);
+        if (!localCheck.available) {
+          setCheckingAvailability(false);
+          return;
+        }
+      } else {
+        setDoctorLocalStatus(null);
+      }
+
+      const range = buildSlotIsoRange(preferredDate, preferredTime, timezone, durationMinutes);
+      if (!range) {
+        setAvailabilityError('Invalid date or time selection.');
+        return;
+      }
+
+      // 2. Automatic live Google Calendar availability check via n8n
+      setCheckingAvailability(true);
+      try {
+        const res = await checkAppointmentAvailability({
+          startAt: range.startAt,
+          endAt: range.endAt,
+          timezone,
+          customerName: fullName.trim() || 'Guest',
+          service: selectedService,
+          doctorId: selectedDoctor?.doctorId || '',
+          doctorName: selectedDoctor?.name || '',
+        });
+        if (reqId !== availReqIdRef.current) return;
+        setAvailability(res);
+      } catch (err) {
+        if (reqId !== availReqIdRef.current) return;
+        setAvailabilityError(
+          err instanceof Error ? err.message : 'Unable to check live availability right now.',
+        );
+      } finally {
+        if (reqId === availReqIdRef.current) {
+          setCheckingAvailability(false);
+        }
+      }
+    },
+    [
+      preferredDate,
+      preferredTime,
+      selectedDoctor,
+      timezone,
+      durationMinutes,
+      doctorSlots,
+      fullName,
+      selectedService,
+    ],
+  );
+
+  // Automatically check doctor availability whenever doctor, date, time, service, or slots update
+  useEffect(() => {
+    if (!preferredDate || !preferredTime || loadingDoctorSlots) return;
+    if (doctors.length > 0 && !selectedDoctor) return;
+    const timer = window.setTimeout(() => {
+      void runAvailabilityCheck();
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [
+    preferredDate,
+    preferredTime,
+    selectedDoctor,
+    selectedService,
+    timezone,
+    doctorSlots,
+    loadingDoctorSlots,
+    doctors.length,
+    runAvailabilityCheck,
+  ]);
+
   async function handleCheckAvailability() {
-    if (!preferredDate || !preferredTime) {
-      setErrors((prev) => ({
-        ...prev,
-        preferredDate: !preferredDate ? 'Choose a date first.' : '',
-      }));
-      return;
-    }
-    const range = buildSlotIsoRange(preferredDate, preferredTime, timezone, durationMinutes);
-    if (!range) {
-      setAvailabilityError('Invalid date or time selection.');
-      return;
-    }
-
-    setCheckingAvailability(true);
-    setAvailability(null);
-    setAvailabilityError('');
-    setConflictMessage('');
-
-    try {
-      const res = await checkAppointmentAvailability({
-        startAt: range.startAt,
-        endAt: range.endAt,
-        timezone,
-        customerName: fullName.trim() || 'Guest',
-        service: selectedService,
-      });
-      setAvailability(res);
-    } catch (err) {
-      setAvailabilityError(
-        err instanceof Error ? err.message : 'Unable to check live availability right now.',
-      );
-    } finally {
-      setCheckingAvailability(false);
-    }
+    await runAvailabilityCheck({ requireDateError: true });
   }
 
   async function handleSubmitFlow(attemptDirectBook: boolean) {
@@ -149,6 +413,11 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
     const range = buildSlotIsoRange(preferredDate, preferredTime, timezone, durationMinutes);
     if (!range) {
       setSubmitError('Unable to compute appointment time range.');
+      return;
+    }
+
+    if (attemptDirectBook && doctorLocalStatus && !doctorLocalStatus.available) {
+      setSubmitError(doctorLocalStatus.message);
       return;
     }
 
@@ -173,6 +442,8 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
     const cleanEmail = email.trim();
     const cleanPhone = phone.trim();
     const cleanMessage = message.trim() || `Interested in ${selectedService}.`;
+    const assignedDoctorId = selectedDoctor?.doctorId || '';
+    const assignedDoctorName = selectedDoctor?.name || '';
 
     try {
       // 1. Submit Lead Intake to n8n
@@ -187,6 +458,8 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
         preferredDate,
         preferredTime,
         timezone,
+        doctorId: assignedDoctorId,
+        doctorName: assignedDoctorName,
         mode: n8nMode,
       });
 
@@ -213,6 +486,8 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
           endAt: range.endAt,
           timezone,
           source: 'website',
+          doctorId: assignedDoctorId,
+          doctorName: assignedDoctorName,
         });
 
         // Handle HTTP 409 slot taken
@@ -286,6 +561,8 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
           calendarEventId: bookingResult?.calendarEventId || '',
           calendarEventUrl: bookingResult?.calendarEventUrl || '',
           bookingConfirmed: isConfirmed,
+          doctorId: assignedDoctorId,
+          doctorName: assignedDoctorName,
           webhookResult,
         });
         firestoreSaved = true;
@@ -295,6 +572,7 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
 
       setResult({
         leadId,
+        doctorName: assignedDoctorName,
         webhook: webhookResult,
         booking: bookingResult,
         followupQueue: followupQueueResult,
@@ -319,7 +597,11 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
     setSubmitError('');
     setConflictMessage('');
     setAvailability(null);
+    setDoctorLocalStatus(null);
     setAvailabilityError('');
+    setSelectedCategory('');
+    setSelectedService('');
+    setSelectedDoctorId('');
     setFullName('');
     setEmail('');
     setPhone('');
@@ -337,10 +619,11 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
     if (data.email) setEmail(data.email);
     if (data.phone) setPhone(data.phone);
     if (data.service) {
-      const matched = publicSettings.services.find(
+      const matched = serviceOptions.find(
         (s) => s.name.toLowerCase() === data.service?.toLowerCase(),
       );
       if (matched) {
+        setSelectedCategory(matched.category);
         setSelectedService(matched.name);
         clearAvailability();
       }
@@ -381,59 +664,42 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
       (assistantBooking?.confirmed && assistantBooking.calendarEventId),
   );
 
+  const handleClinicNavigate = (route: PublicRoute, hash?: string) => {
+    if (route === '/admin') {
+      onNavigateDashboard();
+      return;
+    }
+    if (onNavigate) {
+      onNavigate(route, hash);
+      return;
+    }
+    if (route === '/book-appointment') {
+      scrollToForm();
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      {/* 3-Zone Top Bar Contract */}
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <button
-            type="button"
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {publicSettings.businessName}
-          </button>
-
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-            <a href="#services" className="hover:text-slate-900 whitespace-nowrap shrink-0">
-              Services
-            </a>
-            <a href="#hours" className="hover:text-slate-900 whitespace-nowrap shrink-0">
-              Hours
-            </a>
-            <a href="#faqs" className="hover:text-slate-900 whitespace-nowrap shrink-0">
-              FAQs
-            </a>
-            <button
-              type="button"
-              onClick={onNavigateDashboard}
-              className="hover:text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Staff Dashboard
-            </button>
-          </nav>
-
-          <button
-            type="button"
-            onClick={scrollToForm}
-            className="px-4 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Book Appointment
-          </button>
-        </div>
-      </header>
-
-      <main className="max-w-6xl mx-auto px-6 py-10 space-y-14">
-        {/* Intro Split */}
+    <ClinicLayout
+      currentRoute="/book-appointment"
+      publicSettings={publicSettings}
+      onNavigate={handleClinicNavigate}
+    >
+      <div className="max-w-6xl mx-auto px-5 sm:px-6 py-10 sm:py-14 space-y-14">
+        {/* Intro */}
         <section className="max-w-3xl space-y-4">
-          <p className="text-xs font-medium text-blue-700">Appointment Booking</p>
-          <h1 className="text-3xl md:text-4xl font-bold tracking-tight text-slate-900 leading-tight [text-wrap:balance]">
-            Schedule a conversation with our team
+          <div className="flex items-center gap-3">
+            <span className="w-8 h-px bg-[#C4A46B]" aria-hidden="true" />
+            <p className="text-xs font-medium tracking-[0.06em] text-[#164E52]">
+              Appointment Booking
+            </p>
+          </div>
+          <h1 className="font-editorial text-4xl sm:text-5xl text-[#103B3E] leading-[1.1] tracking-[-0.015em] [text-wrap:balance]">
+            Schedule a consultation with our team
           </h1>
-          <p className="text-base text-slate-600 leading-relaxed max-w-2xl">
+          <p className="text-base text-[#596B70] leading-relaxed max-w-2xl">
             {publicSettings.description}
           </p>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 pt-1">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#596B70] pt-1">
             <span>{publicSettings.locations.join(' / ')}</span>
             <span aria-hidden="true">·</span>
             <span>Timezone: {publicSettings.defaultTimezone}</span>
@@ -444,7 +710,7 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
 
         {/* Booking Form + Side Info */}
         <div ref={formRef} id="services" className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-6 md:p-8">
+          <div className="lg:col-span-8 bg-white border border-[#E4E9E5] rounded-2xl p-6 md:p-8 font-sans">
             {!result && assistantBooking?.confirmed && assistantBooking.calendarEventId ? (
               <div className="space-y-6">
                 <div className="flex items-start gap-3">
@@ -545,6 +811,14 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
                       {isBookingConfirmed ? 'Confirmed' : 'Requested (Pending confirmation)'}
                     </p>
                   </div>
+                  {result.doctorName ? (
+                    <div className="sm:col-span-2">
+                      <p className="text-xs text-slate-500">Assigned Doctor</p>
+                      <p className="text-slate-900 mt-0.5 font-medium">
+                        {result.doctorName} — patient details transferred to Doctor Dashboard
+                      </p>
+                    </div>
+                  ) : null}
                   {isBookingConfirmed && result.booking?.calendarEventId ? (
                     <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 p-3 bg-emerald-50 border border-emerald-200 rounded-lg">
                       <div className="text-xs">
@@ -651,50 +925,199 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
                 className="space-y-7"
                 noValidate
               >
-                {/* Step 1: Select Service */}
-                <div className="space-y-3">
-                  <div className="flex items-baseline justify-between">
-                    <h2 className="text-base font-semibold text-slate-900">1. Choose a service</h2>
+                {/* Step 1: Select Dental Care Category & Treatment */}
+                <div className="space-y-4">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <h2 className="text-base font-semibold text-slate-900">
+                      1. Choose your dental care
+                    </h2>
                     {errors.service ? (
                       <span className="text-xs text-red-600">{errors.service}</span>
                     ) : null}
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {publicSettings.services.map((srv) => {
-                      const active = selectedService === srv.name;
-                      return (
-                        <button
-                          key={srv.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedService(srv.name);
-                            clearAvailability();
-                          }}
-                          className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
-                            active
-                              ? 'border-blue-600 bg-blue-50/40'
-                              : 'border-slate-200 hover:border-slate-300 bg-white'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-sm font-semibold text-slate-900">{srv.name}</span>
-                            <ChevronRight
-                              className={`w-4 h-4 shrink-0 ${
-                                active ? 'text-blue-600' : 'text-slate-300'
-                              }`}
-                            />
-                          </div>
-                          <p className="text-xs text-slate-500 mt-1">
-                            {srv.duration} · {srv.priceLabel}
-                          </p>
-                          <p className="text-xs text-slate-600 mt-2 leading-relaxed line-clamp-2">
-                            {srv.description}
-                          </p>
-                        </button>
-                      );
-                    })}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        htmlFor="bk-category"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        Dental care category *
+                      </label>
+                      <select
+                        id="bk-category"
+                        value={selectedCategory}
+                        onChange={(e) => {
+                          const nextCategory = e.target.value;
+                          setSelectedCategory(nextCategory);
+                          if (!nextCategory) {
+                            setSelectedService('');
+                            setSelectedDoctorId('');
+                          } else {
+                            const matching = serviceOptions.filter(
+                              (s) => s.category === nextCategory,
+                            );
+                            if (
+                              matching.length > 0 &&
+                              !matching.some((s) => s.name === selectedService)
+                            ) {
+                              setSelectedService(matching[0].name);
+                            }
+                          }
+                          setErrors((prev) => ({ ...prev, service: '', doctor: '' }));
+                          clearAvailability();
+                        }}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
+                      >
+                        <option value="">Select a care category…</option>
+                        {availableCategories.map((cat) => (
+                          <option key={cat} value={cat}>
+                            {cat}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="bk-service"
+                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                      >
+                        Treatment / service *
+                      </label>
+                      <select
+                        id="bk-service"
+                        disabled={!selectedCategory}
+                        value={selectedService}
+                        onChange={(e) => {
+                          const nextService = e.target.value;
+                          setSelectedService(nextService);
+                          setErrors((prev) => ({ ...prev, service: '', doctor: '' }));
+                          clearAvailability();
+                        }}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed"
+                      >
+                        {!selectedCategory ? (
+                          <option value="">Select a category first…</option>
+                        ) : (
+                          filteredServices.map((srv) => (
+                            <option key={srv.id} value={srv.name}>
+                              {srv.name}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
                   </div>
+
+                  {selectedService && activeServiceOption ? (
+                    <div className="p-3.5 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="text-sm font-semibold text-[#103B3E]">
+                            {activeServiceOption.name}
+                          </span>
+                          <span className="text-xs text-[#596B70]">
+                            · {activeServiceOption.category}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#596B70] leading-relaxed">
+                          {activeServiceOption.description}
+                        </p>
+                      </div>
+                      <span className="text-xs font-medium text-[#164E52] whitespace-nowrap shrink-0">
+                        {activeServiceOption.duration}
+                        {activeServiceOption.priceLabel ? ` · ${activeServiceOption.priceLabel}` : ''}
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
+
+                {/* Dentist Selection (connected to Doctor Dashboard & auto availability check) */}
+                {doctors.length > 0 ? (
+                  <div className="space-y-3 pt-5 border-t border-slate-200">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <h2 className="text-base font-semibold text-slate-900 inline-flex items-center gap-2">
+                        <Stethoscope className="w-4 h-4 text-[#164E52]" />
+                        Choose your dentist *
+                      </h2>
+                      {errors.doctor ? (
+                        <span className="text-xs text-red-600">{errors.doctor}</span>
+                      ) : null}
+                    </div>
+                    {!selectedCategory ? (
+                      <div className="p-4 rounded-xl border border-dashed border-[#CBD7D0] bg-[#FAF9F5] text-sm text-[#596B70]">
+                        Select a dental care category above to view available dentists for your visit.
+                      </div>
+                    ) : matchingDoctors.length === 0 ? (
+                      <div className="p-4 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] text-sm text-[#596B70]">
+                        {activeDoctorCategory
+                          ? `No dentists are currently available for ${selectedService} under ${activeDoctorCategory}. Please choose another treatment or category.`
+                          : `No dentists are currently available for ${selectedService}. Please choose another treatment or contact our clinic.`}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {matchingDoctors.map((doc) => {
+                          const active = selectedDoctorId === doc.doctorId;
+                          return (
+                            <button
+                              key={doc.doctorId}
+                              type="button"
+                              onClick={() => {
+                                setSelectedDoctorId(doc.doctorId);
+                                setErrors((prev) => ({ ...prev, doctor: '' }));
+                                clearAvailability();
+                              }}
+                              className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+                                active
+                                  ? 'border-[#164E52] bg-[#DCEAE3]/35'
+                                  : 'border-slate-200 hover:border-slate-300 bg-white'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-center gap-3 min-w-0">
+                                  {doc.photoUrl ? (
+                                    <img
+                                      src={doc.photoUrl}
+                                      alt={doc.name}
+                                      className="w-11 h-11 rounded-full object-cover border border-[#E4E9E5] shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-11 h-11 rounded-full bg-[#DCEAE3]/60 border border-[#E4E9E5] text-[#103B3E] text-xs font-semibold flex items-center justify-center shrink-0">
+                                      {getDoctorInitials(doc.name)}
+                                    </div>
+                                  )}
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-semibold text-slate-900 truncate">
+                                      {doc.name}
+                                      {doc.title ? `, ${doc.title}` : ''}
+                                    </p>
+                                    <p className="text-xs text-slate-600 mt-0.5 truncate">
+                                      {doc.specialty}
+                                    </p>
+                                    {getDoctorCategories(doc).length > 0 ? (
+                                      <p className="text-[11px] text-[#164E52] mt-1 truncate">
+                                        {getDoctorCategories(doc).join(' · ')}
+                                      </p>
+                                    ) : null}
+                                  </div>
+                                </div>
+                                <ChevronRight
+                                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                    active ? 'text-[#164E52]' : 'text-slate-300'
+                                  }`}
+                                />
+                              </div>
+                              <p className="text-[11px] text-slate-500 mt-2">
+                                {doc.slotDurationMinutes} min consultation
+                                {doc.consultationFeeNote ? ` · ${doc.consultationFeeNote}` : ''}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
 
                 {/* Step 2: Personal Information */}
                 <div className="space-y-4 pt-5 border-t border-slate-200">
@@ -845,7 +1268,70 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
                     </div>
                   </div>
 
-                  {availability ? (
+                  {/* Automatic doctor open-slots strip */}
+                  {selectedDoctor && preferredDate ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-slate-700">
+                          {selectedDoctor.name}&apos;s schedule on {preferredDate}
+                        </span>
+                        {loadingDoctorSlots ? (
+                          <span className="inline-flex items-center gap-1 text-slate-500">
+                            <Loader2 className="w-3 h-3 animate-spin" /> Loading slots…
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">
+                            {doctorDaySlots.filter((s) => s.available).length} open
+                          </span>
+                        )}
+                      </div>
+                      {doctorDaySlots.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {doctorDaySlots.map((slot) => {
+                            const isPicked = preferredTime === slot.label;
+                            return (
+                              <button
+                                key={slot.label}
+                                type="button"
+                                disabled={!slot.available}
+                                onClick={() => {
+                                  setPreferredTime(slot.label);
+                                  clearAvailability();
+                                }}
+                                className={`px-2.5 py-1 text-xs rounded-md border transition-colors tabular-nums ${
+                                  !slot.available
+                                    ? 'bg-slate-100 border-slate-200 text-slate-400 line-through cursor-not-allowed'
+                                    : isPicked
+                                      ? 'bg-[#164E52] border-[#164E52] text-white cursor-pointer'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:border-[#164E52] cursor-pointer'
+                                }`}
+                              >
+                                {slot.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {/* Automatic Doctor Schedule Status */}
+                  {checkingAvailability ? (
+                    <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-700 flex items-center gap-2.5">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#164E52] shrink-0" />
+                      <span>
+                        Checking {selectedDoctor ? `${selectedDoctor.name}'s` : 'clinic'} availability automatically…
+                      </span>
+                    </div>
+                  ) : doctorLocalStatus && !doctorLocalStatus.available ? (
+                    <div className="p-3.5 rounded-lg border bg-red-50 border-red-200 text-red-900 text-xs flex items-start gap-2.5">
+                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-semibold">Doctor Unavailable at Selected Time</p>
+                        <p className="mt-0.5">{doctorLocalStatus.message}</p>
+                      </div>
+                    </div>
+                  ) : availability ? (
                     <div
                       className={`p-3.5 rounded-lg border text-xs flex items-start gap-2.5 ${
                         availability.available
@@ -860,7 +1346,9 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
                       )}
                       <div>
                         <p className="font-semibold">
-                          {availability.available ? 'Time Available (Not Yet Confirmed)' : 'Time Unavailable'}
+                          {availability.available
+                            ? `${selectedDoctor ? `${selectedDoctor.name} Available` : 'Time Available'} (Not Yet Confirmed)`
+                            : 'Time Unavailable'}
                         </p>
                         <p className="mt-0.5">{availability.message}</p>
                       </div>
@@ -940,7 +1428,11 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
                     </button>
                     <button
                       type="button"
-                      disabled={submitting || !availability?.available}
+                      disabled={
+                        submitting ||
+                        !availability?.available ||
+                        Boolean(doctorLocalStatus && !doctorLocalStatus.available)
+                      }
                       onClick={() => void handleSubmitFlow(true)}
                       className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
@@ -955,13 +1447,16 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
 
           {/* Right Reference Column */}
           <aside className="lg:col-span-4 space-y-6">
-            <div id="hours" className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <h3 className="text-sm font-semibold text-slate-900">Business Hours</h3>
+            <div id="hours" className="bg-white border border-[#E4E9E5] rounded-2xl p-6 space-y-4">
+              <h3 className="font-editorial text-xl text-[#103B3E]">Clinic Hours</h3>
               <dl className="space-y-2 text-xs">
                 {publicSettings.businessHours.map((h) => (
-                  <div key={h.day} className="flex items-center justify-between py-1 border-b border-slate-100 last:border-0">
-                    <dt className="text-slate-600">{h.day}</dt>
-                    <dd className="font-mono-data text-slate-900">
+                  <div
+                    key={h.day}
+                    className="flex items-center justify-between py-1.5 border-b border-[#E4E9E5] last:border-0"
+                  >
+                    <dt className="text-[#596B70]">{h.day}</dt>
+                    <dd className="font-mono-data text-[#103B3E]">
                       {h.closed ? 'Closed' : `${h.open} – ${h.close}`}
                     </dd>
                   </div>
@@ -969,10 +1464,14 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
               </dl>
             </div>
 
-            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-              <h3 className="text-sm font-semibold text-slate-900">Booking &amp; Cancellation Policy</h3>
-              <p className="text-xs text-slate-600 leading-relaxed">{publicSettings.bookingPolicy}</p>
-              <p className="text-xs text-slate-600 leading-relaxed pt-2 border-t border-slate-100">
+            <div className="bg-[#DCEAE3]/45 border border-[#E4E9E5] rounded-2xl p-6 space-y-3">
+              <h3 className="font-editorial text-xl text-[#103B3E]">
+                Booking &amp; Cancellation Policy
+              </h3>
+              <p className="text-xs text-[#596B70] leading-relaxed">
+                {publicSettings.bookingPolicy}
+              </p>
+              <p className="text-xs text-[#596B70] leading-relaxed pt-2 border-t border-[#164E52]/12">
                 {publicSettings.cancellationPolicy}
               </p>
             </div>
@@ -980,18 +1479,13 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
         </div>
 
         {/* FAQs */}
-        <section id="faqs" className="space-y-4 max-w-4xl">
-          <h2 className="text-xl font-semibold text-slate-900">Frequently Asked Questions</h2>
-          <div className="divide-y divide-slate-200 bg-white border border-slate-200 rounded-xl">
-            {publicSettings.faqs.map((faq) => (
-              <div key={faq.id} className="p-6 space-y-1.5">
-                <h3 className="text-sm font-semibold text-slate-900">{faq.question}</h3>
-                <p className="text-sm text-slate-600 leading-relaxed">{faq.answer}</p>
-              </div>
-            ))}
-          </div>
+        <section id="faqs" className="space-y-6 max-w-4xl pt-4">
+          <h2 className="font-editorial text-3xl text-[#103B3E]">
+            Frequently Asked Questions
+          </h2>
+          <FaqAccordion faqs={publicSettings.faqs} />
         </section>
-      </main>
+      </div>
 
       <PublicAiAssistant
         publicSettings={publicSettings}
@@ -1014,6 +1508,6 @@ export function PublicBookingPage({ publicSettings, n8nMode, onNavigateDashboard
         onSyncFromAssistant={handleSyncFromAssistant}
         onSelectBookingIntent={scrollToForm}
       />
-    </div>
+    </ClinicLayout>
   );
 }

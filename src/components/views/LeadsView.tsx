@@ -27,6 +27,7 @@ import {
 import { StatusLabel } from '../StatusLabel';
 import type {
   AppointmentRecord,
+  DoctorRecord,
   LeadRecord,
   LeadStatus,
   PublicSettings,
@@ -46,6 +47,7 @@ const STATUS_OPTIONS: LeadStatus[] = [
 interface Props {
   leads: LeadRecord[];
   appointments: AppointmentRecord[];
+  doctors: DoctorRecord[];
   publicSettings: PublicSettings;
   n8nMode: WebhookMode;
   userRole: UserRole;
@@ -57,6 +59,7 @@ interface Props {
 export function LeadsView({
   leads,
   appointments,
+  doctors,
   publicSettings,
   n8nMode,
   userRole,
@@ -96,6 +99,7 @@ export function LeadsView({
   const [formTz, setFormTz] = useState(publicSettings.defaultTimezone || 'America/New_York');
   const [formSource, setFormSource] = useState('manual');
   const [formStatus, setFormStatus] = useState<LeadStatus>('New');
+  const [formDoctorId, setFormDoctorId] = useState('');
   const [formNotes, setFormNotes] = useState('');
 
   function openAddModal() {
@@ -110,6 +114,7 @@ export function LeadsView({
     setFormTz(publicSettings.defaultTimezone || 'America/New_York');
     setFormSource('manual');
     setFormStatus('New');
+    setFormDoctorId('');
     setFormNotes('');
     setModalOpen(true);
   }
@@ -126,6 +131,7 @@ export function LeadsView({
     setFormTz(lead.timezone || 'America/New_York');
     setFormSource(lead.source || 'website');
     setFormStatus(lead.status);
+    setFormDoctorId(lead.doctorId || '');
     setFormNotes(lead.notes || '');
     setModalOpen(true);
   }
@@ -145,7 +151,8 @@ export function LeadsView({
         lead.email.toLowerCase().includes(q) ||
         lead.service.toLowerCase().includes(q) ||
         lead.leadId.toLowerCase().includes(q) ||
-        lead.phone.toLowerCase().includes(q)
+        lead.phone.toLowerCase().includes(q) ||
+        (lead.doctorName || '').toLowerCase().includes(q)
       );
     });
   }, [leads, search, statusFilter, dateFilter]);
@@ -157,6 +164,7 @@ export function LeadsView({
       return;
     }
 
+    const assignedDoc = doctors.find((d) => d.doctorId === formDoctorId);
     setSaving(true);
     try {
       if (editingLead) {
@@ -172,6 +180,8 @@ export function LeadsView({
           source: formSource,
           status: formStatus,
           notes: formNotes.trim(),
+          doctorId: assignedDoc?.doctorId || '',
+          doctorName: assignedDoc?.name || '',
         });
         onToast('success', 'Lead updated');
         if (selectedLead?.leadId === editingLead.leadId) {
@@ -188,6 +198,8 @@ export function LeadsView({
             source: formSource,
             status: formStatus,
             notes: formNotes.trim(),
+            doctorId: assignedDoc?.doctorId || '',
+            doctorName: assignedDoc?.name || '',
           });
         }
       } else {
@@ -213,6 +225,8 @@ export function LeadsView({
           followupQueueStatus: 'none',
           notes: formNotes.trim(),
           lastContactedAt: '',
+          doctorId: assignedDoc?.doctorId || '',
+          doctorName: assignedDoc?.name || '',
         });
         onToast('success', 'Lead added to Firestore', `Reference ID: ${leadId}`);
       }
@@ -258,6 +272,8 @@ export function LeadsView({
         preferredDate: lead.preferredDate,
         preferredTime: lead.preferredTime,
         timezone: lead.timezone || 'America/New_York',
+        doctorId: lead.doctorId || '',
+        doctorName: lead.doctorName || '',
         mode: n8nMode,
         skipDuplicateCheck: true,
       });
@@ -384,6 +400,7 @@ export function LeadsView({
               <tr className="border-b border-slate-200 text-xs text-slate-500">
                 <th className="py-3 px-5 font-medium">Customer</th>
                 <th className="py-3 px-4 font-medium">Service</th>
+                <th className="py-3 px-4 font-medium">Doctor</th>
                 <th className="py-3 px-4 font-medium">Preferred Slot</th>
                 <th className="py-3 px-4 font-medium">Source</th>
                 <th className="py-3 px-4 font-medium">Status</th>
@@ -394,7 +411,7 @@ export function LeadsView({
             <tbody className="divide-y divide-slate-100 text-sm">
               {filteredLeads.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-sm text-slate-500">
+                  <td colSpan={8} className="py-12 text-center text-sm text-slate-500">
                     No matching leads found.
                   </td>
                 </tr>
@@ -413,6 +430,9 @@ export function LeadsView({
                       </p>
                     </td>
                     <td className="py-3 px-4 text-slate-700 whitespace-nowrap">{lead.service}</td>
+                    <td className="py-3 px-4 text-xs text-slate-700 whitespace-nowrap">
+                      {lead.doctorName || <span className="text-slate-400">Unassigned</span>}
+                    </td>
                     <td className="py-3 px-4 text-xs text-slate-600 whitespace-nowrap tabular-nums">
                       {lead.preferredDate ? formatIsoDateDisplay(lead.preferredDate) : '—'}
                       {lead.preferredTime ? ` · ${lead.preferredTime}` : ''}
@@ -483,6 +503,10 @@ export function LeadsView({
               <div>
                 <p className="text-xs text-slate-500">Source</p>
                 <p className="text-slate-900 capitalize">{selectedLead.source}</p>
+              </div>
+              <div className="col-span-2">
+                <p className="text-xs text-slate-500">Assigned Doctor</p>
+                <p className="text-slate-900">{selectedLead.doctorName || 'Unassigned'}</p>
               </div>
             </div>
 
@@ -801,13 +825,32 @@ export function LeadsView({
                   </select>
                 </div>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Source</label>
-                <input
-                  value={formSource}
-                  onChange={(e) => setFormSource(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Assigned Doctor
+                  </label>
+                  <select
+                    value={formDoctorId}
+                    onChange={(e) => setFormDoctorId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="">Unassigned</option>
+                    {doctors.map((d) => (
+                      <option key={d.doctorId} value={d.doctorId}>
+                        {d.name} ({d.specialty})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Source</label>
+                  <input
+                    value={formSource}
+                    onChange={(e) => setFormSource(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
