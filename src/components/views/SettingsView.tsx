@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { Loader2, Plus, Trash2, Save } from 'lucide-react';
+import { KeyRound, Loader2, Plus, Trash2, Save } from 'lucide-react';
 import { TIMEZONE_OPTIONS } from '../../data/defaultConfig';
 import {
   saveBusinessSettings,
   savePublicSettings,
   updateTeamMemberRole,
 } from '../../lib/dataService';
+import { mapAuthError, sendPasswordReset } from '../../lib/firebase';
 import { generateId } from '../../lib/formatters';
 import { StatusLabel } from '../StatusLabel';
 import type {
@@ -50,6 +51,7 @@ export function SettingsView({
   const [biz, setBiz] = useState<BusinessSettings>(businessSettings);
   const [locationsText, setLocationsText] = useState(publicSettings.locations.join(', '));
   const [saving, setSaving] = useState(false);
+  const [sendingResetUid, setSendingResetUid] = useState('');
 
   const isAdmin = userRole === 'admin';
 
@@ -86,6 +88,19 @@ export function SettingsView({
       await onRefresh();
     } catch (err) {
       onToast('error', 'Role update failed', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  async function handleSendResetLink(member: UserProfile) {
+    if (!isAdmin || !member.email) return;
+    setSendingResetUid(member.uid);
+    try {
+      await sendPasswordReset(member.email);
+      onToast('success', 'Password reset link sent', `Sent a reset link to ${member.email}.`);
+    } catch (err) {
+      onToast('error', 'Could not send reset link', mapAuthError(err));
+    } finally {
+      setSendingResetUid('');
     }
   }
 
@@ -621,7 +636,8 @@ export function SettingsView({
                     <tr className="border-b border-slate-200 text-xs text-slate-500">
                       <th className="py-2.5 pr-4 font-medium">Name</th>
                       <th className="py-2.5 px-4 font-medium">Email</th>
-                      <th className="py-2.5 pl-4 font-medium text-right">Role</th>
+                      <th className="py-2.5 px-4 font-medium">Role</th>
+                      <th className="py-2.5 pl-4 font-medium text-right">Access Link</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -629,7 +645,7 @@ export function SettingsView({
                       <tr key={member.uid}>
                         <td className="py-3 pr-4 font-medium text-slate-900">{member.name}</td>
                         <td className="py-3 px-4 text-slate-600">{member.email}</td>
-                        <td className="py-3 pl-4 text-right">
+                        <td className="py-3 px-4">
                           <select
                             value={member.role}
                             onChange={(e) =>
@@ -640,7 +656,23 @@ export function SettingsView({
                             <option value="admin">admin</option>
                             <option value="manager">manager</option>
                             <option value="staff">staff</option>
+                            <option value="doctor">doctor</option>
                           </select>
+                        </td>
+                        <td className="py-3 pl-4 text-right">
+                          <button
+                            type="button"
+                            disabled={sendingResetUid === member.uid || !member.email}
+                            onClick={() => void handleSendResetLink(member)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border border-[#DDE4DF] text-[#164E52] bg-[#FAF9F5] rounded-lg hover:bg-[#DCEAE3]/50 disabled:opacity-60 transition-colors cursor-pointer"
+                          >
+                            {sendingResetUid === member.uid ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <KeyRound className="w-3 h-3" />
+                            )}
+                            Send Reset Link
+                          </button>
                         </td>
                       </tr>
                     ))}

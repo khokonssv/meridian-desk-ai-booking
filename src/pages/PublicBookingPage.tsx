@@ -6,7 +6,7 @@ import {
   Calendar,
   Clock,
   ArrowLeft,
-  ChevronRight,
+  Check,
   ExternalLink,
   Search,
   Stethoscope,
@@ -49,6 +49,8 @@ import type {
 import { PublicAiAssistant, type AssistantSyncPayload } from '../components/PublicAiAssistant';
 import { ClinicLayout } from '../components/clinic/ClinicLayout';
 import { FaqAccordion } from '../components/clinic/ClinicPrimitives';
+import { ClinicDatePicker } from '../components/ui/ClinicDatePicker';
+import { ClinicSelect } from '../components/ui/ClinicSelect';
 import {
   DENTAL_SERVICE_CATALOG,
   type DentalServiceTemplate,
@@ -778,7 +780,7 @@ export function PublicBookingPage({
                   {isBookingConfirmed ? (
                     <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0 mt-0.5" />
                   ) : result.webhook.ok ? (
-                    <CheckCircle2 className="w-6 h-6 text-blue-600 shrink-0 mt-0.5" />
+                    <CheckCircle2 className="w-6 h-6 text-[#164E52] shrink-0 mt-0.5" />
                   ) : (
                     <AlertCircle className="w-6 h-6 text-amber-600 shrink-0 mt-0.5" />
                   )}
@@ -925,29 +927,40 @@ export function PublicBookingPage({
                 className="space-y-7"
                 noValidate
               >
-                {/* Step 1: Select Dental Care Category & Treatment */}
+                {/* Step 01: Select Dental Care Category & Treatment */}
                 <div className="space-y-4">
                   <div className="flex items-baseline justify-between gap-2">
-                    <h2 className="text-base font-semibold text-slate-900">
-                      1. Choose your dental care
-                    </h2>
+                    <div className="space-y-0.5">
+                      <h2 className="text-base font-semibold text-[#103B3E]">
+                        <span className="text-[#C4A46B] font-medium mr-1.5 tabular-nums">01.</span>
+                        Choose your dental care
+                      </h2>
+                    </div>
                     {errors.service ? (
-                      <span className="text-xs text-red-600">{errors.service}</span>
+                      <span className="text-xs font-medium text-red-600">{errors.service}</span>
                     ) : null}
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label
                         htmlFor="bk-category"
-                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                        className="block text-xs font-medium text-[#3D4F54] mb-1.5"
                       >
                         Dental care category *
                       </label>
-                      <select
+                      <ClinicSelect
                         id="bk-category"
                         value={selectedCategory}
-                        onChange={(e) => {
-                          const nextCategory = e.target.value;
+                        placeholder="Select a care category…"
+                        options={availableCategories.map((cat) => {
+                          const count = serviceOptions.filter((s) => s.category === cat).length;
+                          return {
+                            value: cat,
+                            label: cat,
+                            badge: count > 0 ? `${count}` : undefined,
+                          };
+                        })}
+                        onChange={(nextCategory) => {
                           setSelectedCategory(nextCategory);
                           if (!nextCategory) {
                             setSelectedService('');
@@ -966,54 +979,42 @@ export function PublicBookingPage({
                           setErrors((prev) => ({ ...prev, service: '', doctor: '' }));
                           clearAvailability();
                         }}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
-                      >
-                        <option value="">Select a care category…</option>
-                        {availableCategories.map((cat) => (
-                          <option key={cat} value={cat}>
-                            {cat}
-                          </option>
-                        ))}
-                      </select>
+                      />
                     </div>
 
                     <div>
                       <label
                         htmlFor="bk-service"
-                        className="block text-xs font-medium text-slate-700 mb-1.5"
+                        className="block text-xs font-medium text-[#3D4F54] mb-1.5"
                       >
                         Treatment / service *
                       </label>
-                      <select
+                      <ClinicSelect
                         id="bk-service"
                         disabled={!selectedCategory}
                         value={selectedService}
-                        onChange={(e) => {
-                          const nextService = e.target.value;
+                        placeholder={
+                          !selectedCategory ? 'Select a category first…' : 'Choose a treatment…'
+                        }
+                        options={filteredServices.map((srv) => ({
+                          value: srv.name,
+                          label: srv.name,
+                          badge: srv.duration || undefined,
+                        }))}
+                        onChange={(nextService) => {
                           setSelectedService(nextService);
                           setErrors((prev) => ({ ...prev, service: '', doctor: '' }));
                           clearAvailability();
                         }}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed"
-                      >
-                        {!selectedCategory ? (
-                          <option value="">Select a category first…</option>
-                        ) : (
-                          filteredServices.map((srv) => (
-                            <option key={srv.id} value={srv.name}>
-                              {srv.name}
-                            </option>
-                          ))
-                        )}
-                      </select>
+                      />
                     </div>
                   </div>
 
                   {selectedService && activeServiceOption ? (
-                    <div className="p-3.5 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                    <div className="p-4 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                       <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="text-sm font-semibold text-[#103B3E]">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
+                          <span className="font-semibold text-[#103B3E]">
                             {activeServiceOption.name}
                           </span>
                           <span className="text-xs text-[#596B70]">
@@ -1024,7 +1025,7 @@ export function PublicBookingPage({
                           {activeServiceOption.description}
                         </p>
                       </div>
-                      <span className="text-xs font-medium text-[#164E52] whitespace-nowrap shrink-0">
+                      <span className="text-xs font-medium text-[#164E52] whitespace-nowrap shrink-0 tabular-nums">
                         {activeServiceOption.duration}
                         {activeServiceOption.priceLabel ? ` · ${activeServiceOption.priceLabel}` : ''}
                       </span>
@@ -1032,24 +1033,27 @@ export function PublicBookingPage({
                   ) : null}
                 </div>
 
-                {/* Dentist Selection (connected to Doctor Dashboard & auto availability check) */}
+                {/* Step 02: Dentist Selection (connected to Doctor Dashboard & auto availability check) */}
                 {doctors.length > 0 ? (
-                  <div className="space-y-3 pt-5 border-t border-slate-200">
+                  <div className="space-y-4 pt-6 border-t border-[#E4E9E5]">
                     <div className="flex items-baseline justify-between gap-2">
-                      <h2 className="text-base font-semibold text-slate-900 inline-flex items-center gap-2">
-                        <Stethoscope className="w-4 h-4 text-[#164E52]" />
+                      <h2 className="text-base font-semibold text-[#103B3E] inline-flex items-center gap-2">
+                        <span className="text-[#C4A46B] font-medium tabular-nums">02.</span>
                         Choose your dentist *
                       </h2>
                       {errors.doctor ? (
-                        <span className="text-xs text-red-600">{errors.doctor}</span>
+                        <span className="text-xs font-medium text-red-600">{errors.doctor}</span>
                       ) : null}
                     </div>
                     {!selectedCategory ? (
-                      <div className="p-4 rounded-xl border border-dashed border-[#CBD7D0] bg-[#FAF9F5] text-sm text-[#596B70]">
-                        Select a dental care category above to view available dentists for your visit.
+                      <div className="px-4 py-5 rounded-xl border border-dashed border-[#CBD7D0] bg-[#FAF9F5] flex items-center gap-3 text-sm text-[#596B70]">
+                        <Stethoscope className="w-4 h-4 text-[#164E52] shrink-0" />
+                        <span>
+                          Select a dental care category above to view available dentists for your visit.
+                        </span>
                       </div>
                     ) : matchingDoctors.length === 0 ? (
-                      <div className="p-4 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] text-sm text-[#596B70]">
+                      <div className="px-4 py-5 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] text-sm text-[#596B70]">
                         {activeDoctorCategory
                           ? `No dentists are currently available for ${selectedService} under ${activeDoctorCategory}. Please choose another treatment or category.`
                           : `No dentists are currently available for ${selectedService}. Please choose another treatment or contact our clinic.`}
@@ -1067,47 +1071,52 @@ export function PublicBookingPage({
                                 setErrors((prev) => ({ ...prev, doctor: '' }));
                                 clearAvailability();
                               }}
-                              className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+                              className={`text-left p-4 rounded-xl border transition-all duration-150 cursor-pointer ${
                                 active
-                                  ? 'border-[#164E52] bg-[#DCEAE3]/35'
-                                  : 'border-slate-200 hover:border-slate-300 bg-white'
+                                  ? 'border-[#164E52] bg-[#DCEAE3]/35 ring-1 ring-[#164E52]/20'
+                                  : 'border-[#E4E9E5] hover:border-[#B9C8C0] bg-white hover:bg-[#FAF9F5]/60'
                               }`}
                             >
-                              <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-start justify-between gap-2.5">
                                 <div className="flex items-center gap-3 min-w-0">
                                   {doc.photoUrl ? (
                                     <img
                                       src={doc.photoUrl}
                                       alt={doc.name}
-                                      className="w-11 h-11 rounded-full object-cover border border-[#E4E9E5] shrink-0"
+                                      className="w-12 h-12 rounded-full object-cover border border-[#E4E9E5] shrink-0"
                                     />
                                   ) : (
-                                    <div className="w-11 h-11 rounded-full bg-[#DCEAE3]/60 border border-[#E4E9E5] text-[#103B3E] text-xs font-semibold flex items-center justify-center shrink-0">
+                                    <div className="w-12 h-12 rounded-full bg-[#DCEAE3]/70 border border-[#E4E9E5] text-[#103B3E] text-xs font-semibold flex items-center justify-center shrink-0">
                                       {getDoctorInitials(doc.name)}
                                     </div>
                                   )}
                                   <div className="min-w-0">
-                                    <p className="text-sm font-semibold text-slate-900 truncate">
+                                    <p className="text-sm font-semibold text-[#103B3E] truncate">
                                       {doc.name}
                                       {doc.title ? `, ${doc.title}` : ''}
                                     </p>
-                                    <p className="text-xs text-slate-600 mt-0.5 truncate">
+                                    <p className="text-xs text-[#596B70] mt-0.5 truncate">
                                       {doc.specialty}
                                     </p>
                                     {getDoctorCategories(doc).length > 0 ? (
-                                      <p className="text-[11px] text-[#164E52] mt-1 truncate">
+                                      <p className="text-[11px] text-[#164E52] font-medium mt-1 truncate">
                                         {getDoctorCategories(doc).join(' · ')}
                                       </p>
                                     ) : null}
                                   </div>
                                 </div>
-                                <ChevronRight
-                                  className={`w-4 h-4 shrink-0 mt-0.5 ${
-                                    active ? 'text-[#164E52]' : 'text-slate-300'
+                                <span
+                                  className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-0.5 transition-colors ${
+                                    active
+                                      ? 'bg-[#164E52] text-white'
+                                      : 'border border-[#DDE4DF] text-transparent'
                                   }`}
-                                />
+                                  aria-hidden="true"
+                                >
+                                  <Check className="w-3 h-3" />
+                                </span>
                               </div>
-                              <p className="text-[11px] text-slate-500 mt-2">
+                              <p className="text-[11px] text-[#596B70] mt-3 pt-2.5 border-t border-[#E4E9E5]/80 tabular-nums">
                                 {doc.slotDurationMinutes} min consultation
                                 {doc.consultationFeeNote ? ` · ${doc.consultationFeeNote}` : ''}
                               </p>
@@ -1119,12 +1128,17 @@ export function PublicBookingPage({
                   </div>
                 ) : null}
 
-                {/* Step 2: Personal Information */}
-                <div className="space-y-4 pt-5 border-t border-slate-200">
-                  <h2 className="text-base font-semibold text-slate-900">2. Your contact details</h2>
+                {/* Step 03: Personal Information */}
+                <div className="space-y-4 pt-6 border-t border-[#E4E9E5]">
+                  <h2 className="text-base font-semibold text-[#103B3E]">
+                    <span className="text-[#C4A46B] font-medium mr-1.5 tabular-nums">
+                      {doctors.length > 0 ? '03.' : '02.'}
+                    </span>
+                    Your contact details
+                  </h2>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <label htmlFor="bk-name" className="block text-xs font-medium text-slate-700 mb-1.5">
+                      <label htmlFor="bk-name" className="block text-xs font-medium text-[#3D4F54] mb-1.5">
                         Full name *
                       </label>
                       <input
@@ -1134,7 +1148,7 @@ export function PublicBookingPage({
                         onChange={(e) => setFullName(e.target.value)}
                         placeholder="Jane Doe"
                         maxLength={120}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                        className="w-full px-3.5 py-2.5 text-sm border border-[#DDE4DF] rounded-xl text-[#103B3E] placeholder:text-[#98A6AA] transition-colors hover:border-[#B9C8C0] focus:outline-none focus:ring-2 focus:ring-[#164E52]/15 focus:border-[#164E52]"
                       />
                       {errors.fullName ? (
                         <p className="text-xs text-red-600 mt-1">{errors.fullName}</p>
@@ -1142,7 +1156,7 @@ export function PublicBookingPage({
                     </div>
 
                     <div>
-                      <label htmlFor="bk-email" className="block text-xs font-medium text-slate-700 mb-1.5">
+                      <label htmlFor="bk-email" className="block text-xs font-medium text-[#3D4F54] mb-1.5">
                         Email address *
                       </label>
                       <input
@@ -1152,7 +1166,7 @@ export function PublicBookingPage({
                         onChange={(e) => setEmail(e.target.value)}
                         placeholder="jane@example.com"
                         maxLength={200}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                        className="w-full px-3.5 py-2.5 text-sm border border-[#DDE4DF] rounded-xl text-[#103B3E] placeholder:text-[#98A6AA] transition-colors hover:border-[#B9C8C0] focus:outline-none focus:ring-2 focus:ring-[#164E52]/15 focus:border-[#164E52]"
                       />
                       {errors.email ? (
                         <p className="text-xs text-red-600 mt-1">{errors.email}</p>
@@ -1160,7 +1174,7 @@ export function PublicBookingPage({
                     </div>
 
                     <div className="sm:col-span-2">
-                      <label htmlFor="bk-phone" className="block text-xs font-medium text-slate-700 mb-1.5">
+                      <label htmlFor="bk-phone" className="block text-xs font-medium text-[#3D4F54] mb-1.5">
                         Phone number *
                       </label>
                       <input
@@ -1170,7 +1184,7 @@ export function PublicBookingPage({
                         onChange={(e) => setPhone(e.target.value)}
                         placeholder="+1 555 123 4567"
                         maxLength={40}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                        className="w-full px-3.5 py-2.5 text-sm border border-[#DDE4DF] rounded-xl text-[#103B3E] placeholder:text-[#98A6AA] transition-colors hover:border-[#B9C8C0] focus:outline-none focus:ring-2 focus:ring-[#164E52]/15 focus:border-[#164E52]"
                       />
                       {errors.phone ? (
                         <p className="text-xs text-red-600 mt-1">{errors.phone}</p>
@@ -1179,22 +1193,25 @@ export function PublicBookingPage({
                   </div>
                 </div>
 
-                {/* Step 3: Preferred Date & Time + Live Availability Check */}
-                <div className="space-y-4 pt-5 border-t border-slate-200">
-                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                    <h2 className="text-base font-semibold text-slate-900">
-                      3. Choose date &amp; check availability
+                {/* Step 04: Preferred Date & Time + Live Availability Check */}
+                <div className="space-y-4 pt-6 border-t border-[#E4E9E5]">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                    <h2 className="text-base font-semibold text-[#103B3E]">
+                      <span className="text-[#C4A46B] font-medium mr-1.5 tabular-nums">
+                        {doctors.length > 0 ? '04.' : '03.'}
+                      </span>
+                      Choose date &amp; check availability
                     </h2>
                     <button
                       type="button"
                       disabled={checkingAvailability || !preferredDate}
                       onClick={() => void handleCheckAvailability()}
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs font-medium border border-slate-300 text-slate-800 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium border border-[#CBD7D0] text-[#103B3E] rounded-lg bg-white hover:bg-[#FAF9F5] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                     >
                       {checkingAvailability ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#164E52]" />
                       ) : (
-                        <Search className="w-3.5 h-3.5" />
+                        <Search className="w-3.5 h-3.5 text-[#164E52]" />
                       )}
                       Check Availability
                     </button>
@@ -1202,21 +1219,24 @@ export function PublicBookingPage({
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div>
-                      <label htmlFor="bk-date" className="block text-xs font-medium text-slate-700 mb-1.5">
-                        <span className="inline-flex items-center gap-1">
-                          <Calendar className="w-3.5 h-3.5 text-slate-400" /> Preferred date *
+                      <label htmlFor="bk-date" className="block text-xs font-medium text-[#3D4F54] mb-1.5">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Calendar className="w-3.5 h-3.5 text-[#596B70]" /> Preferred date *
                         </span>
                       </label>
-                      <input
+                      <ClinicDatePicker
                         id="bk-date"
-                        type="date"
                         min={getTodayIso()}
                         value={preferredDate}
-                        onChange={(e) => {
-                          setPreferredDate(e.target.value);
+                        placeholder="Select a date"
+                        hasError={Boolean(errors.preferredDate)}
+                        closedDays={selectedDoctor?.workingHours
+                          .filter((h) => h.closed)
+                          .map((h) => h.day)}
+                        onChange={(nextIso) => {
+                          setPreferredDate(nextIso);
                           clearAvailability();
                         }}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                       />
                       {errors.preferredDate ? (
                         <p className="text-xs text-red-600 mt-1">{errors.preferredDate}</p>
@@ -1224,63 +1244,61 @@ export function PublicBookingPage({
                     </div>
 
                     <div>
-                      <label htmlFor="bk-time" className="block text-xs font-medium text-slate-700 mb-1.5">
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="w-3.5 h-3.5 text-slate-400" /> Preferred time *
+                      <label htmlFor="bk-time" className="block text-xs font-medium text-[#3D4F54] mb-1.5">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 text-[#596B70]" /> Preferred time *
                         </span>
                       </label>
-                      <select
+                      <ClinicSelect
                         id="bk-time"
                         value={preferredTime}
-                        onChange={(e) => {
-                          setPreferredTime(e.target.value);
+                        tabular
+                        options={PREFERRED_TIME_SLOTS.map((slot) => ({
+                          value: slot,
+                          label: slot,
+                        }))}
+                        onChange={(nextTime) => {
+                          setPreferredTime(nextTime);
                           clearAvailability();
                         }}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                      >
-                        {PREFERRED_TIME_SLOTS.map((slot) => (
-                          <option key={slot} value={slot}>
-                            {slot}
-                          </option>
-                        ))}
-                      </select>
+                      />
                     </div>
 
                     <div>
-                      <label htmlFor="bk-tz" className="block text-xs font-medium text-slate-700 mb-1.5">
+                      <label htmlFor="bk-tz" className="block text-xs font-medium text-[#3D4F54] mb-1.5">
                         Timezone
                       </label>
-                      <select
+                      <ClinicSelect
                         id="bk-tz"
                         value={timezone}
-                        onChange={(e) => {
-                          setTimezone(e.target.value);
+                        searchable
+                        searchPlaceholder="Search timezone…"
+                        align="right"
+                        options={TIMEZONE_OPTIONS.map((tz) => ({
+                          value: tz,
+                          label: tz,
+                        }))}
+                        onChange={(nextTz) => {
+                          setTimezone(nextTz);
                           clearAvailability();
                         }}
-                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                      >
-                        {TIMEZONE_OPTIONS.map((tz) => (
-                          <option key={tz} value={tz}>
-                            {tz}
-                          </option>
-                        ))}
-                      </select>
+                      />
                     </div>
                   </div>
 
                   {/* Automatic doctor open-slots strip */}
                   {selectedDoctor && preferredDate ? (
-                    <div className="space-y-2">
+                    <div className="p-3.5 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] space-y-2.5">
                       <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-slate-700">
+                        <span className="font-medium text-[#103B3E]">
                           {selectedDoctor.name}&apos;s schedule on {preferredDate}
                         </span>
                         {loadingDoctorSlots ? (
-                          <span className="inline-flex items-center gap-1 text-slate-500">
+                          <span className="inline-flex items-center gap-1 text-[#596B70]">
                             <Loader2 className="w-3 h-3 animate-spin" /> Loading slots…
                           </span>
                         ) : (
-                          <span className="text-slate-500">
+                          <span className="text-[#596B70] tabular-nums">
                             {doctorDaySlots.filter((s) => s.available).length} open
                           </span>
                         )}
@@ -1298,12 +1316,12 @@ export function PublicBookingPage({
                                   setPreferredTime(slot.label);
                                   clearAvailability();
                                 }}
-                                className={`px-2.5 py-1 text-xs rounded-md border transition-colors tabular-nums ${
+                                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors tabular-nums ${
                                   !slot.available
-                                    ? 'bg-slate-100 border-slate-200 text-slate-400 line-through cursor-not-allowed'
+                                    ? 'bg-white/60 border-[#E4E9E5] text-[#A2B0B3] line-through cursor-not-allowed'
                                     : isPicked
                                       ? 'bg-[#164E52] border-[#164E52] text-white cursor-pointer'
-                                      : 'bg-white border-slate-200 text-slate-700 hover:border-[#164E52] cursor-pointer'
+                                      : 'bg-white border-[#DDE4DF] text-[#103B3E] hover:border-[#164E52] cursor-pointer'
                                 }`}
                               >
                                 {slot.label}
@@ -1317,30 +1335,30 @@ export function PublicBookingPage({
 
                   {/* Automatic Doctor Schedule Status */}
                   {checkingAvailability ? (
-                    <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-700 flex items-center gap-2.5">
+                    <div className="p-3.5 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] text-xs text-[#3D4F54] flex items-center gap-2.5">
                       <Loader2 className="w-4 h-4 animate-spin text-[#164E52] shrink-0" />
                       <span>
                         Checking {selectedDoctor ? `${selectedDoctor.name}'s` : 'clinic'} availability automatically…
                       </span>
                     </div>
                   ) : doctorLocalStatus && !doctorLocalStatus.available ? (
-                    <div className="p-3.5 rounded-lg border bg-red-50 border-red-200 text-red-900 text-xs flex items-start gap-2.5">
+                    <div className="p-3.5 rounded-xl border bg-red-50/80 border-red-200 text-red-900 text-xs flex items-start gap-2.5">
                       <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                       <div>
-                        <p className="font-semibold">Doctor Unavailable at Selected Time</p>
+                        <p className="font-semibold">Dentist Unavailable at Selected Time</p>
                         <p className="mt-0.5">{doctorLocalStatus.message}</p>
                       </div>
                     </div>
                   ) : availability ? (
                     <div
-                      className={`p-3.5 rounded-lg border text-xs flex items-start gap-2.5 ${
+                      className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
                         availability.available
-                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                          : 'bg-red-50 border-red-200 text-red-900'
+                          ? 'bg-[#DCEAE3]/45 border-[#B7D2C5] text-[#103B3E]'
+                          : 'bg-red-50/80 border-red-200 text-red-900'
                       }`}
                     >
                       {availability.available ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                        <CheckCircle2 className="w-4 h-4 text-[#164E52] shrink-0 mt-0.5" />
                       ) : (
                         <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                       )}
@@ -1356,13 +1374,13 @@ export function PublicBookingPage({
                   ) : null}
 
                   {availabilityError ? (
-                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
+                    <div className="p-3.5 bg-amber-50/80 border border-amber-200 rounded-xl text-xs text-amber-900">
                       {availabilityError} You can still submit an appointment request below.
                     </div>
                   ) : null}
 
                   {conflictMessage ? (
-                    <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 flex items-start gap-2">
+                    <div className="p-3.5 bg-red-50/80 border border-red-200 rounded-xl text-xs text-red-900 flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
                       <div>
                         <p className="font-semibold">Slot no longer available</p>
@@ -1372,29 +1390,32 @@ export function PublicBookingPage({
                   ) : null}
                 </div>
 
-                {/* Step 4: Notes & Consent */}
-                <div className="space-y-4 pt-5 border-t border-slate-200">
+                {/* Step 05: Notes & Consent */}
+                <div className="space-y-4 pt-6 border-t border-[#E4E9E5]">
                   <div>
-                    <label htmlFor="bk-msg" className="block text-base font-semibold text-slate-900 mb-2">
-                      4. Additional notes
+                    <label htmlFor="bk-msg" className="block text-base font-semibold text-[#103B3E] mb-2">
+                      <span className="text-[#C4A46B] font-medium mr-1.5 tabular-nums">
+                        {doctors.length > 0 ? '05.' : '04.'}
+                      </span>
+                      Additional notes
                     </label>
                     <textarea
                       id="bk-msg"
                       rows={3}
                       value={message}
                       onChange={(e) => setMessage(e.target.value)}
-                      placeholder="Share anything helpful about your goals or questions prior to the session…"
+                      placeholder="Share anything helpful about your dental goals, sensitivity, or questions before your visit…"
                       maxLength={2500}
-                      className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-y"
+                      className="w-full px-3.5 py-2.5 text-sm border border-[#DDE4DF] rounded-xl text-[#103B3E] placeholder:text-[#98A6AA] transition-colors hover:border-[#B9C8C0] focus:outline-none focus:ring-2 focus:ring-[#164E52]/15 focus:border-[#164E52] resize-y"
                     />
                   </div>
 
-                  <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer">
+                  <label className="flex items-start gap-2.5 text-xs text-[#596B70] cursor-pointer leading-relaxed">
                     <input
                       type="checkbox"
                       checked={followupConsent}
                       onChange={(e) => setFollowupConsent(e.target.checked)}
-                      className="mt-0.5"
+                      className="mt-0.5 accent-[#164E52] rounded"
                     />
                     <span>
                       I give explicit consent to receive helpful follow-up emails about this inquiry
@@ -1405,23 +1426,23 @@ export function PublicBookingPage({
                 </div>
 
                 {submitError ? (
-                  <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 flex items-start gap-2">
+                  <div className="p-3.5 bg-red-50/80 border border-red-200 rounded-xl text-sm text-red-700 flex items-start gap-2">
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>{submitError}</span>
                   </div>
                 ) : null}
 
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pt-2">
-                  <p className="text-xs text-slate-500 max-w-md leading-relaxed">
+                <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 pt-5 border-t border-[#E4E9E5]">
+                  <p className="text-xs text-[#596B70] max-w-xs leading-relaxed">
                     {submitting && submitStepLabel
                       ? submitStepLabel
-                      : 'Check availability to book directly on Google Calendar, or submit an inquiry request.'}
+                      : 'Select an open time to confirm directly on Google Calendar, or send a request.'}
                   </p>
-                  <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
                     <button
                       type="submit"
                       disabled={submitting}
-                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 border border-slate-300 text-slate-800 text-sm font-medium rounded-lg hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 border border-[#CBD7D0] text-[#103B3E] text-sm font-medium rounded-xl bg-white hover:bg-[#FAF9F5] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                     >
                       {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
                       Submit Request
@@ -1434,7 +1455,7 @@ export function PublicBookingPage({
                         Boolean(doctorLocalStatus && !doctorLocalStatus.available)
                       }
                       onClick={() => void handleSubmitFlow(true)}
-                      className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#164E52] text-white text-sm font-medium rounded-xl hover:bg-[#103B3E] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
                       Book Available Time

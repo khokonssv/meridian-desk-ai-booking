@@ -54,15 +54,37 @@ service cloud.firestore {
       );
     }
 
+    function myUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Doctor accounts can ONLY be provisioned by a verified Admin inside /users/{uid}.
+    // Allowing signed-in admin-created doctors to access their scoped portal avoids
+    // locking them out when default Firebase verification emails are filtered or delayed.
+    function isDoctor() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        myUserData().role == 'doctor';
+    }
+
+    function isAssignedDoctor(targetDoctorId) {
+      return isDoctor() &&
+        targetDoctorId is string &&
+        targetDoctorId.size() > 0 &&
+        'doctorId' in myUserData() &&
+        myUserData().doctorId == targetDoctorId;
+    }
+
     // ---------- Validation Blueprints ----------
 
     function isValidUser(data) {
       return data.keys().hasAll(['uid', 'name', 'email', 'role', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'name', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'email', 'role', 'doctorId', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && isValidEmail(data.email)
-        && data.role in ['admin', 'manager', 'staff']
+        && data.role in ['admin', 'manager', 'staff', 'doctor']
+        && (!('doctorId' in data) || (data.doctorId is string && data.doctorId.size() <= 128 && data.doctorId.matches('^[a-zA-Z0-9_\\-]*$')))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -313,7 +335,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'doctorId', 'name', 'title', 'specialty', 'qualification', 'bio',
           'active', 'slotDurationMinutes', 'consultationFeeNote',
-          'services', 'categories', 'photoUrl', 'workingHours', 'linkedUid', 'createdAt', 'updatedAt'
+          'services', 'categories', 'photoUrl', 'workingHours', 'linkedUid', 'loginEmail', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.doctorId)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
@@ -345,6 +367,7 @@ service cloud.firestore {
         && data.workingHours is list && data.workingHours.size() <= 7
         && (data.workingHours.size() == 0 || data.workingHours[0] is map)
         && data.linkedUid is string && data.linkedUid.size() <= 128
+        && (!('loginEmail' in data) || (data.loginEmail is string && (data.loginEmail == '' || isValidEmail(data.loginEmail))))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -366,25 +389,60 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidDoctorMessage(data) {
+      return data.keys().hasAll([
+          'messageId', 'doctorId', 'doctorName', 'senderRole', 'senderUid',
+          'senderName', 'category', 'subject', 'body', 'patientName',
+          'appointmentId', 'leadId', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'messageId', 'doctorId', 'doctorName', 'senderRole', 'senderUid',
+          'senderName', 'category', 'subject', 'body', 'patientName',
+          'appointmentId', 'leadId', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.messageId)
+        && isValidId(data.doctorId)
+        && data.doctorName is string && data.doctorName.size() <= 120
+        && data.senderRole in ['staff', 'doctor']
+        && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
+        && data.category in ['Patient Update', 'Follow-up Request', 'Reschedule Request', 'Lab / Referral', 'General Note']
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 160
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2500
+        && data.patientName is string && data.patientName.size() <= 120
+        && data.appointmentId is string && data.appointmentId.size() <= 128
+        && data.leadId is string && data.leadId.size() <= 128
+        && data.status in ['Sent', 'Read', 'Completed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // ---------- Users Collection ----------
 
     match /users/{userId} {
       allow get: if isValidId(userId) && (
-        (isVerified() && request.auth.uid == userId) || isAdmin()
+        isAdmin() ||
+        (isVerified() && request.auth.uid == userId) ||
+        (isSignedIn() && request.auth.uid == userId && resource.data.role == 'doctor')
       );
       allow list: if isAdmin();
 
-      allow create: if isVerified()
-        && isValidId(userId)
+      allow create: if isValidId(userId)
         && isValidUser(incoming())
         && incoming().uid == userId
-        && incoming().uid == request.auth.uid
-        && incoming().email == request.auth.token.email
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          (isBootstrappedAdmin() && incoming().role == 'admin') ||
-          (!isBootstrappedAdmin() && incoming().role == 'staff')
+          (
+            isVerified()
+            && incoming().uid == request.auth.uid
+            && incoming().email == request.auth.token.email
+            && (
+              (isBootstrappedAdmin() && incoming().role == 'admin') ||
+              (!isBootstrappedAdmin() && incoming().role == 'staff')
+            )
+          ) ||
+          isAdmin()
         );
 
       allow update: if isVerified()
@@ -396,7 +454,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])) ||
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'updatedAt']))
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'doctorId', 'updatedAt']))
         );
 
       allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
@@ -405,8 +463,10 @@ service cloud.firestore {
     // ---------- Leads Collection ----------
 
     match /leads/{leadId} {
-      allow get: if isValidId(leadId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(leadId) && (
+        isStaff() || ('doctorId' in resource.data && isAssignedDoctor(resource.data.doctorId))
+      );
+      allow list: if isStaff() || ('doctorId' in resource.data && isAssignedDoctor(resource.data.doctorId));
 
       allow create: if isValidId(leadId)
         && isValidLead(incoming())
@@ -418,22 +478,33 @@ service cloud.firestore {
           isStaff()
         );
 
-      allow update: if isStaff()
-        && isValidId(leadId)
+      allow update: if isValidId(leadId)
         && isValidLead(incoming())
         && incoming().leadId == existing().leadId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin() ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'fullName', 'email', 'phone', 'service', 'message',
-            'preferredDate', 'preferredTime', 'timezone', 'source',
-            'status', 'hubspotSynced', 'acknowledgementEmailSent',
-            'webhookMode', 'webhookStatus', 'followUpOptOut',
-            'followupConsent', 'followupQueueStatus',
-            'notes', 'lastContactedAt', 'doctorId', 'doctorName', 'updatedAt'
-          ])
+          (
+            isStaff() && (
+              isAdmin() ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'fullName', 'email', 'phone', 'service', 'message',
+                'preferredDate', 'preferredTime', 'timezone', 'source',
+                'status', 'hubspotSynced', 'acknowledgementEmailSent',
+                'webhookMode', 'webhookStatus', 'followUpOptOut',
+                'followupConsent', 'followupQueueStatus',
+                'notes', 'lastContactedAt', 'doctorId', 'doctorName', 'updatedAt'
+              ])
+            )
+          ) ||
+          (
+            ('doctorId' in existing() && isAssignedDoctor(existing().doctorId))
+            && incoming().doctorId == existing().doctorId
+            && (!('doctorName' in existing()) || incoming().doctorName == existing().doctorName)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'notes', 'lastContactedAt', 'updatedAt'
+            ])
+          )
         );
 
       allow delete: if isValidId(leadId) && isAdmin();
@@ -442,8 +513,10 @@ service cloud.firestore {
     // ---------- Appointments Collection ----------
 
     match /appointments/{appointmentId} {
-      allow get: if isValidId(appointmentId) && isStaff();
-      allow list: if isStaff();
+      allow get: if isValidId(appointmentId) && (
+        isStaff() || ('doctorId' in resource.data && isAssignedDoctor(resource.data.doctorId))
+      );
+      allow list: if isStaff() || ('doctorId' in resource.data && isAssignedDoctor(resource.data.doctorId));
 
       allow create: if isValidId(appointmentId)
         && isValidAppointment(incoming())
@@ -460,21 +533,33 @@ service cloud.firestore {
           isStaff()
         );
 
-      allow update: if isStaff()
-        && isValidId(appointmentId)
+      allow update: if isValidId(appointmentId)
         && isValidAppointment(incoming())
         && incoming().appointmentId == existing().appointmentId
         && incoming().leadId == existing().leadId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin() ||
           (
-            existing().status != 'Cancelled' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'preferredDate', 'preferredTime', 'timezone', 'startAt', 'endAt', 'service',
-              'calendarEventId', 'calendarEventUrl', 'status', 'bookingConfirmed', 'notes',
-              'doctorId', 'doctorName', 'updatedAt'
+            isStaff() && (
+              isAdmin() ||
+              (
+                existing().status != 'Cancelled' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'preferredDate', 'preferredTime', 'timezone', 'startAt', 'endAt', 'service',
+                  'calendarEventId', 'calendarEventUrl', 'status', 'bookingConfirmed', 'notes',
+                  'doctorId', 'doctorName', 'updatedAt'
+                ])
+              )
+            )
+          ) ||
+          (
+            ('doctorId' in existing() && isAssignedDoctor(existing().doctorId))
+            && existing().status != 'Cancelled'
+            && incoming().doctorId == existing().doctorId
+            && (!('doctorName' in existing()) || incoming().doctorName == existing().doctorName)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'notes', 'updatedAt'
             ])
           )
         );
@@ -613,8 +698,10 @@ service cloud.firestore {
     // ---------- Doctors Collection (Non-PII Profiles & Schedules) ----------
 
     match /doctors/{doctorId} {
-      allow get: if isValidId(doctorId) && (isStaff() || existing().active == true);
-      allow list: if isStaff() || resource.data.active == true;
+      allow get: if isValidId(doctorId) && (
+        isStaff() || existing().active == true || (isDoctor() && existing().linkedUid == request.auth.uid)
+      );
+      allow list: if isStaff() || resource.data.active == true || (isDoctor() && resource.data.linkedUid == request.auth.uid);
 
       allow create: if isAdmin()
         && isValidId(doctorId)
@@ -623,8 +710,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isStaff()
-        && isValidId(doctorId)
+      allow update: if isValidId(doctorId)
         && isValidDoctor(incoming())
         && incoming().doctorId == existing().doctorId
         && incoming().createdAt == existing().createdAt
@@ -632,6 +718,7 @@ service cloud.firestore {
         && (
           isAdmin() ||
           (
+            (isStaff() || isDoctor()) &&
             existing().linkedUid == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'workingHours', 'slotDurationMinutes', 'active', 'services', 'bio', 'photoUrl', 'updatedAt'
@@ -645,8 +732,15 @@ service cloud.firestore {
     // ---------- Doctor Slots Collection (Non-PII Availability Occupancy) ----------
 
     match /doctorSlots/{slotId} {
-      allow get: if isValidId(slotId) && (isStaff() || resource == null || resource.data.status in ['booked', 'requested', 'blocked']);
-      allow list: if isStaff() || resource.data.status in ['booked', 'requested', 'blocked'];
+      allow get: if isValidId(slotId) && (
+        isStaff() ||
+        resource == null ||
+        ('doctorId' in resource.data && isAssignedDoctor(resource.data.doctorId)) ||
+        resource.data.status in ['booked', 'requested', 'blocked']
+      );
+      allow list: if isStaff() ||
+        ('doctorId' in resource.data && isAssignedDoctor(resource.data.doctorId)) ||
+        resource.data.status in ['booked', 'requested', 'blocked'];
 
       allow create: if isValidId(slotId)
         && isValidDoctorSlot(incoming())
@@ -656,13 +750,14 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/doctors/$(incoming().doctorId))
         && (
           isStaff() ||
+          isAssignedDoctor(incoming().doctorId) ||
           (
             incoming().status in ['booked', 'requested'] &&
             get(/databases/$(database)/documents/doctors/$(incoming().doctorId)).data.active == true
           )
         );
 
-      allow update: if isStaff()
+      allow update: if (isStaff() || isAssignedDoctor(existing().doctorId))
         && isValidId(slotId)
         && isValidDoctorSlot(incoming())
         && incoming().slotId == existing().slotId
@@ -673,7 +768,52 @@ service cloud.firestore {
           'date', 'startAt', 'endAt', 'status', 'updatedAt'
         ]);
 
-      allow delete: if isValidId(slotId) && isStaff();
+      allow delete: if isValidId(slotId) && (isStaff() || isAssignedDoctor(existing().doctorId));
+    }
+
+    // ---------- Doctor Messages Collection (Two-Way Staff <-> Doctor Exchange) ----------
+
+    match /doctorMessages/{messageId} {
+      allow get: if isValidId(messageId) && (
+        isStaff() || ('doctorId' in resource.data && isAssignedDoctor(resource.data.doctorId))
+      );
+      allow list: if isStaff() || ('doctorId' in resource.data && isAssignedDoctor(resource.data.doctorId));
+
+      allow create: if isValidId(messageId)
+        && isValidDoctorMessage(incoming())
+        && incoming().messageId == messageId
+        && incoming().senderUid == request.auth.uid
+        && incoming().status == 'Sent'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/doctors/$(incoming().doctorId))
+        && (
+          (isStaff() && incoming().senderRole == 'staff') ||
+          (isAssignedDoctor(incoming().doctorId) && incoming().senderRole == 'doctor')
+        );
+
+      allow update: if isValidId(messageId)
+        && isValidDoctorMessage(incoming())
+        && incoming().messageId == existing().messageId
+        && incoming().doctorId == existing().doctorId
+        && incoming().doctorName == existing().doctorName
+        && incoming().senderRole == existing().senderRole
+        && incoming().senderUid == existing().senderUid
+        && incoming().senderName == existing().senderName
+        && incoming().category == existing().category
+        && incoming().subject == existing().subject
+        && incoming().body == existing().body
+        && incoming().patientName == existing().patientName
+        && incoming().appointmentId == existing().appointmentId
+        && incoming().leadId == existing().leadId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && (
+          isStaff() || isAssignedDoctor(existing().doctorId)
+        );
+
+      allow delete: if isValidId(messageId) && isAdmin();
     }
   }
 }

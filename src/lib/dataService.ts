@@ -25,6 +25,9 @@ import type {
   BusinessSettings,
   ChatMessage,
   ConversationRecord,
+  DoctorMessageCategory,
+  DoctorMessageRecord,
+  DoctorMessageStatus,
   DoctorRecord,
   DoctorSlotRecord,
   DoctorSlotStatus,
@@ -40,7 +43,7 @@ import type {
   UserRole,
 } from '../types';
 import { buildDeterministicSlotId } from './doctorAvailability';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, doctorDb, getActiveDb, handleFirestoreError, OperationType } from './firebase';
 import { generateId, sanitizeString } from './formatters';
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'khokonh819@gmail.com';
@@ -48,7 +51,7 @@ export const BOOTSTRAPPED_ADMIN_EMAIL = 'khokonh819@gmail.com';
 // ---------- Public Settings (Non-PII Knowledge Base) ----------
 export async function loadPublicSettings(): Promise<PublicSettings> {
   try {
-    const snap = await getDoc(doc(db, 'settings', 'public'));
+    const snap = await getDoc(doc(getActiveDb(), 'settings', 'public'));
     if (!snap.exists()) return DEFAULT_PUBLIC_SETTINGS;
     return snap.data() as PublicSettings;
   } catch (error) {
@@ -60,7 +63,7 @@ export async function loadPublicSettings(): Promise<PublicSettings> {
 export async function savePublicSettings(settings: PublicSettings): Promise<void> {
   const path = 'settings/public';
   try {
-    await setDoc(doc(db, 'settings', 'public'), {
+    await setDoc(doc(getActiveDb(), 'settings', 'public'), {
       businessName: sanitizeString(settings.businessName, 120) || 'Service Business',
       description: sanitizeString(settings.description, 1500),
       locations: settings.locations.map((l) => sanitizeString(l, 120)).filter(Boolean).slice(0, 10),
@@ -83,7 +86,7 @@ export async function savePublicSettings(settings: PublicSettings): Promise<void
 export async function loadBusinessSettings(): Promise<BusinessSettings> {
   const path = 'settings/business';
   try {
-    const snap = await getDoc(doc(db, 'settings', 'business'));
+    const snap = await getDoc(doc(getActiveDb(), 'settings', 'business'));
     if (!snap.exists()) return DEFAULT_BUSINESS_SETTINGS;
     return snap.data() as BusinessSettings;
   } catch (error) {
@@ -94,7 +97,7 @@ export async function loadBusinessSettings(): Promise<BusinessSettings> {
 export async function saveBusinessSettings(settings: BusinessSettings): Promise<void> {
   const path = 'settings/business';
   try {
-    await setDoc(doc(db, 'settings', 'business'), {
+    await setDoc(doc(getActiveDb(), 'settings', 'business'), {
       n8nMode: settings.n8nMode === 'production' ? 'production' : 'test',
       escalationEmail: sanitizeString(settings.escalationEmail, 200),
       hubspotStatusNote: sanitizeString(settings.hubspotStatusNote, 500),
@@ -117,7 +120,7 @@ export async function ensureUserProfile(user: {
 }): Promise<UserProfile> {
   const path = `users/${user.uid}`;
   try {
-    const ref = doc(db, 'users', user.uid);
+    const ref = doc(getActiveDb(), 'users', user.uid);
     const snap = await getDoc(ref);
     if (snap.exists()) {
       return snap.data() as UserProfile;
@@ -139,10 +142,40 @@ export async function ensureUserProfile(user: {
   }
 }
 
+export async function getExistingUserProfile(uid: string): Promise<UserProfile | null> {
+  const cleanUid = sanitizeString(uid, 128);
+  if (!cleanUid) return null;
+  const snap = await getDoc(doc(getActiveDb(), 'users', cleanUid));
+  return snap.exists() ? (snap.data() as UserProfile) : null;
+}
+
+export async function createDoctorUserProfile(input: {
+  uid: string;
+  name: string;
+  email: string;
+  doctorId: string;
+}): Promise<void> {
+  const cleanUid = sanitizeString(input.uid, 128);
+  const path = `users/${cleanUid}`;
+  try {
+    await setDoc(doc(getActiveDb(), 'users', cleanUid), {
+      uid: cleanUid,
+      name: sanitizeString(input.name, 120) || 'Doctor',
+      email: sanitizeString(input.email, 200),
+      role: 'doctor' as UserRole,
+      doctorId: sanitizeString(input.doctorId, 128),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
 export async function listTeamMembers(): Promise<UserProfile[]> {
   const path = 'users';
   try {
-    const q = query(collection(db, path), limit(50));
+    const q = query(collection(getActiveDb(), path), limit(50));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as UserProfile);
   } catch (error) {
@@ -150,12 +183,18 @@ export async function listTeamMembers(): Promise<UserProfile[]> {
   }
 }
 
-export async function updateTeamMemberRole(uid: string, name: string, role: UserRole): Promise<void> {
+export async function updateTeamMemberRole(
+  uid: string,
+  name: string,
+  role: UserRole,
+  doctorId?: string,
+): Promise<void> {
   const path = `users/${uid}`;
   try {
-    await updateDoc(doc(db, 'users', uid), {
+    await updateDoc(doc(getActiveDb(), 'users', uid), {
       name: sanitizeString(name, 120),
       role,
+      ...(doctorId !== undefined ? { doctorId: sanitizeString(doctorId, 128) } : {}),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -262,10 +301,10 @@ export async function persistPublicIntakeBatch(input: {
   };
 
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'leads', leadData.leadId), leadData);
-    batch.set(doc(db, 'appointments', appointmentId), appointmentData);
-    batch.set(doc(db, 'automationLogs', executionId), logData);
+    const batch = writeBatch(getActiveDb());
+    batch.set(doc(getActiveDb(), 'leads', leadData.leadId), leadData);
+    batch.set(doc(getActiveDb(), 'appointments', appointmentId), appointmentData);
+    batch.set(doc(getActiveDb(), 'automationLogs', executionId), logData);
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'leads+appointments+automationLogs');
@@ -284,7 +323,7 @@ export async function persistPublicIntakeBatch(input: {
       leadData.preferredDate,
       leadData.preferredTime,
     );
-    const slotRef = doc(db, 'doctorSlots', slotId);
+    const slotRef = doc(getActiveDb(), 'doctorSlots', slotId);
     try {
       const existingSlot = await getDoc(slotRef);
       if (!existingSlot.exists()) {
@@ -318,13 +357,46 @@ export async function persistPublicIntakeBatch(input: {
   return { appointmentId, executionId, slotReserved };
 }
 
+// ---------- Timestamp Sort Helper (avoids requiring composite indexes) ----------
+function toMillis(value: unknown): number {
+  if (!value) return 0;
+  if (typeof value === 'object' && value !== null) {
+    if ('toMillis' in value && typeof (value as { toMillis?: unknown }).toMillis === 'function') {
+      return (value as { toMillis: () => number }).toMillis();
+    }
+    if ('seconds' in value && typeof (value as { seconds?: unknown }).seconds === 'number') {
+      return (value as { seconds: number }).seconds * 1000;
+    }
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  return 0;
+}
+
 // ---------- Leads CRUD ----------
 export async function listLeads(): Promise<LeadRecord[]> {
   const path = 'leads';
   try {
-    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+    const q = query(collection(getActiveDb(), path), orderBy('createdAt', 'desc'), limit(200));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as LeadRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listDoctorLeads(doctorId: string): Promise<LeadRecord[]> {
+  const cleanDoctorId = sanitizeString(doctorId, 128);
+  if (!cleanDoctorId) return [];
+  const path = 'leads';
+  try {
+    const q = query(collection(getActiveDb(), path), where('doctorId', '==', cleanDoctorId), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as LeadRecord)
+      .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -333,7 +405,7 @@ export async function listLeads(): Promise<LeadRecord[]> {
 export async function createManualLead(input: Omit<LeadRecord, 'createdAt' | 'updatedAt'>): Promise<void> {
   const path = `leads/${input.leadId}`;
   try {
-    await setDoc(doc(db, 'leads', input.leadId), {
+    await setDoc(doc(getActiveDb(), 'leads', input.leadId), {
       leadId: sanitizeString(input.leadId, 128),
       fullName: sanitizeString(input.fullName, 120),
       email: sanitizeString(input.email, 200),
@@ -392,7 +464,7 @@ export async function updateLead(
 ): Promise<void> {
   const path = `leads/${leadId}`;
   try {
-    await updateDoc(doc(db, 'leads', leadId), {
+    await updateDoc(doc(getActiveDb(), 'leads', leadId), {
       ...updates,
       updatedAt: serverTimestamp(),
     });
@@ -404,7 +476,7 @@ export async function updateLead(
 export async function deleteLead(leadId: string): Promise<void> {
   const path = `leads/${leadId}`;
   try {
-    await deleteDoc(doc(db, 'leads', leadId));
+    await deleteDoc(doc(getActiveDb(), 'leads', leadId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -414,9 +486,24 @@ export async function deleteLead(leadId: string): Promise<void> {
 export async function listAppointments(): Promise<AppointmentRecord[]> {
   const path = 'appointments';
   try {
-    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+    const q = query(collection(getActiveDb(), path), orderBy('createdAt', 'desc'), limit(200));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as AppointmentRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listDoctorAppointments(doctorId: string): Promise<AppointmentRecord[]> {
+  const cleanDoctorId = sanitizeString(doctorId, 128);
+  if (!cleanDoctorId) return [];
+  const path = 'appointments';
+  try {
+    const q = query(collection(getActiveDb(), path), where('doctorId', '==', cleanDoctorId), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as AppointmentRecord)
+      .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -442,7 +529,7 @@ export async function updateAppointment(
 ): Promise<void> {
   const path = `appointments/${appointmentId}`;
   try {
-    await updateDoc(doc(db, 'appointments', appointmentId), {
+    await updateDoc(doc(getActiveDb(), 'appointments', appointmentId), {
       ...updates,
       updatedAt: serverTimestamp(),
     });
@@ -454,7 +541,7 @@ export async function updateAppointment(
 export async function deleteAppointment(appointmentId: string): Promise<void> {
   const path = `appointments/${appointmentId}`;
   try {
-    await deleteDoc(doc(db, 'appointments', appointmentId));
+    await deleteDoc(doc(getActiveDb(), 'appointments', appointmentId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -464,7 +551,7 @@ export async function deleteAppointment(appointmentId: string): Promise<void> {
 export async function listConversations(): Promise<ConversationRecord[]> {
   const path = 'conversations';
   try {
-    const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(100));
+    const q = query(collection(getActiveDb(), path), orderBy('updatedAt', 'desc'), limit(100));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as ConversationRecord);
   } catch (error) {
@@ -506,7 +593,7 @@ export async function createConversation(input: {
   try {
     const cleanEventId = sanitizeString(input.calendarEventId || '', 200);
     const confirmed = Boolean(input.bookingConfirmed && cleanEventId.length > 0);
-    await setDoc(doc(db, 'conversations', input.conversationId), {
+    await setDoc(doc(getActiveDb(), 'conversations', input.conversationId), {
       conversationId: sanitizeString(input.conversationId, 128),
       leadId: sanitizeString(input.leadId, 128),
       customerName: sanitizeString(input.customerName, 120),
@@ -603,7 +690,7 @@ export async function updateConversation(
     if (clean.bookingConfirmed === true && !clean.calendarEventId?.trim()) {
       clean.bookingConfirmed = false;
     }
-    await updateDoc(doc(db, 'conversations', conversationId), {
+    await updateDoc(doc(getActiveDb(), 'conversations', conversationId), {
       ...clean,
       updatedAt: serverTimestamp(),
     });
@@ -623,7 +710,7 @@ export async function publishStaffLiveReply(
   }
   const path = `liveReplies/${cleanChannelId}`;
   try {
-    await setDoc(doc(db, 'liveReplies', cleanChannelId), {
+    await setDoc(doc(getActiveDb(), 'liveReplies', cleanChannelId), {
       channelId: cleanChannelId,
       messages: allStaffMessages.slice(-40).map((m) => ({
         id: sanitizeString(m.id, 64),
@@ -646,7 +733,7 @@ export function subscribeToLiveStaffReplies(
   if (!channelId || channelId.length < 32) {
     return () => {};
   }
-  const ref = doc(db, 'liveReplies', channelId);
+  const ref = doc(getActiveDb(), 'liveReplies', channelId);
   return onSnapshot(
     ref,
     (snap) => {
@@ -671,7 +758,7 @@ export function subscribeToLiveStaffReplies(
 export async function listFollowups(): Promise<FollowupRecord[]> {
   const path = 'followups';
   try {
-    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+    const q = query(collection(getActiveDb(), path), orderBy('createdAt', 'desc'), limit(200));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as FollowupRecord);
   } catch (error) {
@@ -694,7 +781,7 @@ export async function createFollowup(input: {
 }): Promise<void> {
   const path = `followups/${input.followupId}`;
   try {
-    await setDoc(doc(db, 'followups', input.followupId), {
+    await setDoc(doc(getActiveDb(), 'followups', input.followupId), {
       followupId: sanitizeString(input.followupId, 128),
       leadId: sanitizeString(input.leadId, 128),
       leadName: sanitizeString(input.leadName, 120),
@@ -728,7 +815,7 @@ export async function updateFollowup(
 ): Promise<void> {
   const path = `followups/${followupId}`;
   try {
-    await updateDoc(doc(db, 'followups', followupId), {
+    await updateDoc(doc(getActiveDb(), 'followups', followupId), {
       ...updates,
       updatedAt: serverTimestamp(),
     });
@@ -741,7 +828,7 @@ export async function updateFollowup(
 export async function listAutomationLogs(): Promise<AutomationLogRecord[]> {
   const path = 'automationLogs';
   try {
-    const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+    const q = query(collection(getActiveDb(), path), orderBy('createdAt', 'desc'), limit(200));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as AutomationLogRecord);
   } catch (error) {
@@ -752,7 +839,7 @@ export async function listAutomationLogs(): Promise<AutomationLogRecord[]> {
 export async function recordAutomationLog(input: Omit<AutomationLogRecord, 'createdAt'>): Promise<void> {
   const path = `automationLogs/${input.executionId}`;
   try {
-    await setDoc(doc(db, 'automationLogs', input.executionId), {
+    await setDoc(doc(getActiveDb(), 'automationLogs', input.executionId), {
       executionId: sanitizeString(input.executionId, 128),
       workflowName: sanitizeString(input.workflowName, 120),
       leadId: sanitizeString(input.leadId, 128),
@@ -773,7 +860,7 @@ export async function recordAutomationLog(input: Omit<AutomationLogRecord, 'crea
 export async function listDoctors(): Promise<DoctorRecord[]> {
   const path = 'doctors';
   try {
-    const q = query(collection(db, path), orderBy('name', 'asc'), limit(50));
+    const q = query(collection(getActiveDb(), path), orderBy('name', 'asc'), limit(50));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as DoctorRecord);
   } catch (error) {
@@ -784,7 +871,7 @@ export async function listDoctors(): Promise<DoctorRecord[]> {
 export async function listActiveDoctors(): Promise<DoctorRecord[]> {
   const path = 'doctors';
   try {
-    const q = query(collection(db, path), where('active', '==', true), limit(50));
+    const q = query(collection(getActiveDb(), path), where('active', '==', true), limit(50));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => d.data() as DoctorRecord)
@@ -792,6 +879,31 @@ export async function listActiveDoctors(): Promise<DoctorRecord[]> {
   } catch (error) {
     console.warn('Unable to load active doctors:', error);
     return [];
+  }
+}
+
+export async function getDoctorById(doctorId: string): Promise<DoctorRecord | null> {
+  const cleanId = sanitizeString(doctorId, 128);
+  if (!cleanId) return null;
+  const path = `doctors/${cleanId}`;
+  try {
+    const snap = await getDoc(doc(getActiveDb(), 'doctors', cleanId));
+    return snap.exists() ? (snap.data() as DoctorRecord) : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function getDoctorByLinkedUid(uid: string): Promise<DoctorRecord | null> {
+  const cleanUid = sanitizeString(uid, 128);
+  if (!cleanUid) return null;
+  const path = 'doctors';
+  try {
+    const q = query(collection(getActiveDb(), path), where('linkedUid', '==', cleanUid), limit(1));
+    const snap = await getDocs(q);
+    return snap.empty ? null : (snap.docs[0].data() as DoctorRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
@@ -849,17 +961,20 @@ export async function saveDoctor(
       closed: Boolean(h.closed),
     })),
     linkedUid: sanitizeString(doctor.linkedUid || '', 128),
+    ...(doctor.loginEmail !== undefined
+      ? { loginEmail: sanitizeString(doctor.loginEmail, 200) }
+      : {}),
     updatedAt: serverTimestamp(),
   };
 
   try {
     if (isNew) {
-      await setDoc(doc(db, 'doctors', cleanId), {
+      await setDoc(doc(getActiveDb(), 'doctors', cleanId), {
         ...payload,
         createdAt: serverTimestamp(),
       });
     } else {
-      await updateDoc(doc(db, 'doctors', cleanId), payload);
+      await updateDoc(doc(getActiveDb(), 'doctors', cleanId), payload);
     }
   } catch (error) {
     handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
@@ -890,8 +1005,26 @@ export async function updateDoctorSchedule(
         : '';
   }
   try {
-    await updateDoc(doc(db, 'doctors', doctorId), {
+    await updateDoc(doc(getActiveDb(), 'doctors', doctorId), {
       ...cleanUpdates,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateDoctorLoginLink(
+  doctorId: string,
+  linkedUid: string,
+  loginEmail: string,
+): Promise<void> {
+  const cleanId = sanitizeString(doctorId, 128);
+  const path = `doctors/${cleanId}`;
+  try {
+    await updateDoc(doc(getActiveDb(), 'doctors', cleanId), {
+      linkedUid: sanitizeString(linkedUid, 128),
+      loginEmail: sanitizeString(loginEmail, 200),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -902,7 +1035,7 @@ export async function updateDoctorSchedule(
 export async function deleteDoctor(doctorId: string): Promise<void> {
   const path = `doctors/${doctorId}`;
   try {
-    await deleteDoc(doc(db, 'doctors', doctorId));
+    await deleteDoc(doc(getActiveDb(), 'doctors', doctorId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -912,7 +1045,20 @@ export async function deleteDoctor(doctorId: string): Promise<void> {
 export async function listDoctorSlots(): Promise<DoctorSlotRecord[]> {
   const path = 'doctorSlots';
   try {
-    const q = query(collection(db, path), limit(200));
+    const q = query(collection(getActiveDb(), path), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as DoctorSlotRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listDoctorSlotsByDoctor(doctorId: string): Promise<DoctorSlotRecord[]> {
+  const cleanDoctorId = sanitizeString(doctorId, 128);
+  if (!cleanDoctorId) return [];
+  const path = 'doctorSlots';
+  try {
+    const q = query(collection(getActiveDb(), path), where('doctorId', '==', cleanDoctorId), limit(200));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as DoctorSlotRecord);
   } catch (error) {
@@ -926,7 +1072,7 @@ export async function listPublicDoctorSlots(
 ): Promise<DoctorSlotRecord[]> {
   try {
     const q = query(
-      collection(db, 'doctorSlots'),
+      collection(getActiveDb(), 'doctorSlots'),
       where('status', 'in', ['booked', 'requested', 'blocked']),
       limit(200),
     );
@@ -954,7 +1100,7 @@ export async function createDoctorSlot(input: {
 }): Promise<void> {
   const cleanSlotId = sanitizeString(input.slotId, 128);
   const path = `doctorSlots/${cleanSlotId}`;
-  const ref = doc(db, 'doctorSlots', cleanSlotId);
+  const ref = doc(getActiveDb(), 'doctorSlots', cleanSlotId);
   let exists = false;
   try {
     const snap = await getDoc(ref);
@@ -987,9 +1133,152 @@ export async function createDoctorSlot(input: {
 export async function deleteDoctorSlot(slotId: string): Promise<void> {
   const path = `doctorSlots/${slotId}`;
   try {
-    await deleteDoc(doc(db, 'doctorSlots', slotId));
+    await deleteDoc(doc(getActiveDb(), 'doctorSlots', slotId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------- Doctor Messages CRUD (Two-Way Staff <-> Doctor Exchange) ----------
+export async function listDoctorMessages(): Promise<DoctorMessageRecord[]> {
+  const path = 'doctorMessages';
+  try {
+    const q = query(collection(getActiveDb(), path), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as DoctorMessageRecord)
+      .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listDoctorMessagesForDoctor(
+  doctorId: string,
+): Promise<DoctorMessageRecord[]> {
+  const cleanDoctorId = sanitizeString(doctorId, 128);
+  if (!cleanDoctorId) return [];
+  const path = 'doctorMessages';
+  try {
+    const q = query(collection(getActiveDb(), path), where('doctorId', '==', cleanDoctorId), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as DoctorMessageRecord)
+      .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export function subscribeDoctorMessages(
+  onUpdate: (messages: DoctorMessageRecord[]) => void,
+  onError?: (error: Error) => void,
+): () => void {
+  const path = 'doctorMessages';
+  const q = query(collection(db, path), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows = snap.docs
+        .map((d) => d.data() as DoctorMessageRecord)
+        .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+      onUpdate(rows);
+    },
+    (error) => {
+      if (onError) {
+        onError(error);
+      } else {
+        console.warn('Unable to subscribe to doctor messages:', error);
+      }
+    },
+  );
+}
+
+export function subscribeDoctorMessagesForDoctor(
+  doctorId: string,
+  onUpdate: (messages: DoctorMessageRecord[]) => void,
+  onError?: (error: Error) => void,
+): () => void {
+  const cleanDoctorId = sanitizeString(doctorId, 128);
+  if (!cleanDoctorId) return () => {};
+  const path = 'doctorMessages';
+  const q = query(collection(doctorDb, path), where('doctorId', '==', cleanDoctorId), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows = snap.docs
+        .map((d) => d.data() as DoctorMessageRecord)
+        .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+      onUpdate(rows);
+    },
+    (error) => {
+      if (onError) {
+        onError(error);
+      } else {
+        console.warn('Unable to subscribe to assigned doctor messages:', error);
+      }
+    },
+  );
+}
+
+export async function createDoctorMessage(input: {
+  messageId?: string;
+  doctorId: string;
+  doctorName: string;
+  senderRole: 'staff' | 'doctor';
+  senderUid: string;
+  senderName: string;
+  category: DoctorMessageCategory;
+  subject: string;
+  body: string;
+  patientName?: string;
+  appointmentId?: string;
+  leadId?: string;
+}): Promise<DoctorMessageRecord> {
+  const messageId = sanitizeString(input.messageId || generateId('dmsg'), 128);
+  const path = `doctorMessages/${messageId}`;
+  const payload = {
+    messageId,
+    doctorId: sanitizeString(input.doctorId, 128),
+    doctorName: sanitizeString(input.doctorName, 120),
+    senderRole: input.senderRole,
+    senderUid: sanitizeString(input.senderUid, 128),
+    senderName: sanitizeString(input.senderName, 120) || (input.senderRole === 'doctor' ? 'Doctor' : 'Staff'),
+    category: input.category,
+    subject: sanitizeString(input.subject, 160),
+    body: sanitizeString(input.body, 2500),
+    patientName: sanitizeString(input.patientName || '', 120),
+    appointmentId: sanitizeString(input.appointmentId || '', 128),
+    leadId: sanitizeString(input.leadId || '', 128),
+    status: 'Sent' as DoctorMessageStatus,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(getActiveDb(), 'doctorMessages', messageId), payload);
+    return {
+      ...payload,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateDoctorMessageStatus(
+  messageId: string,
+  status: DoctorMessageStatus,
+): Promise<void> {
+  const cleanId = sanitizeString(messageId, 128);
+  const path = `doctorMessages/${cleanId}`;
+  try {
+    await updateDoc(doc(getActiveDb(), 'doctorMessages', cleanId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

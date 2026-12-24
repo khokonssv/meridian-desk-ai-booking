@@ -8,15 +8,24 @@ import {
   Loader2,
   MailCheck,
   RefreshCw,
+  Stethoscope,
+  Users,
 } from 'lucide-react';
+import { FIREBASE_AUTH_DOMAIN } from '../lib/firebase';
 
 interface Props {
   signingIn: boolean;
   error: string;
   notice?: string;
   unverifiedEmail?: string | null;
+  allowSignUp?: boolean;
+  portalLabel?: string;
+  portalTitle?: string;
+  portalSubtitle?: string;
+  switchPortalLabel?: string;
+  onSwitchPortal?: () => void;
   onSignIn: (email: string, password: string) => Promise<void>;
-  onSignUp: (name: string, email: string, password: string) => Promise<void>;
+  onSignUp?: (name: string, email: string, password: string) => Promise<void>;
   onResetPassword: (email: string) => Promise<void>;
   onResendVerification?: () => Promise<void>;
   onCheckVerified?: () => Promise<void>;
@@ -33,6 +42,12 @@ export function AuthGate({
   error,
   notice,
   unverifiedEmail,
+  allowSignUp = false,
+  portalLabel = 'Staff Portal',
+  portalTitle,
+  portalSubtitle,
+  switchPortalLabel,
+  onSwitchPortal,
   onSignIn,
   onSignUp,
   onResetPassword,
@@ -74,6 +89,10 @@ export function AuthGate({
     }
 
     if (mode === 'signup') {
+      if (!allowSignUp || !onSignUp) {
+        setLocalError('Account creation is managed by the clinic administrator.');
+        return;
+      }
       if (name.trim().length < 2) {
         setLocalError('Please enter your full name.');
         return;
@@ -130,8 +149,25 @@ export function AuthGate({
                   Confirm your email address
                 </h1>
                 <p className="text-sm text-[#596B70] leading-relaxed">
-                  Your account (<span className="font-medium text-[#103B3E]">{unverifiedEmail}</span>) needs a verified email address before accessing staff dashboard records. Click the verification link in your inbox, then continue below.
+                  Your account (<span className="font-medium text-[#103B3E]">{unverifiedEmail}</span>) needs a verified email address before accessing{' '}
+                  {portalLabel === 'Doctor Portal' ? 'your Doctor Portal records' : 'staff dashboard records'}.
+                  Click the verification link in your inbox, then continue below.
                 </p>
+                <div className="rounded-lg border border-[#E4E9E5] bg-[#FAF9F5] px-3 py-2.5 text-[11px] text-[#596B70] leading-relaxed space-y-1">
+                  <p className="font-medium text-[#103B3E]">Didn&apos;t receive the email?</p>
+                  <p>
+                    Check your <span className="font-medium text-[#103B3E]">Spam, Junk, or Promotions</span> folder
+                    {FIREBASE_AUTH_DOMAIN ? (
+                      <>
+                        {' '}for an email from{' '}
+                        <span className="font-mono-data text-[#103B3E]">
+                          noreply@{FIREBASE_AUTH_DOMAIN}
+                        </span>
+                      </>
+                    ) : null}
+                    . Wait at least 1 minute before clicking Resend so the request isn&apos;t rate-limited.
+                  </p>
+                </div>
               </div>
 
               {displayError ? (
@@ -182,27 +218,50 @@ export function AuthGate({
             </>
           ) : (
             <>
-              <div className="space-y-2">
-                <p className="text-xs font-medium tracking-[0.06em] text-[#164E52]">
-                  Staff Portal
-                </p>
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      portalLabel === 'Doctor Portal'
+                        ? 'bg-[#164E52] text-white'
+                        : 'bg-[#DCEAE3] text-[#164E52]'
+                    }`}
+                  >
+                    {portalLabel === 'Doctor Portal' ? (
+                      <Stethoscope className="w-5 h-5" />
+                    ) : (
+                      <Users className="w-5 h-5" />
+                    )}
+                  </div>
+                  <div>
+                    <p className="text-xs font-semibold tracking-[0.06em] text-[#164E52] uppercase">
+                      {portalLabel}
+                    </p>
+                    <p className="text-[11px] text-[#596B70]">
+                      {portalLabel === 'Doctor Portal'
+                        ? 'Private clinician access'
+                        : 'Clinic admin & staff workspace'}
+                    </p>
+                  </div>
+                </div>
                 <h1 className="font-editorial text-3xl text-[#103B3E] leading-tight">
                   {mode === 'signin'
-                    ? 'Sign in to the dashboard'
+                    ? portalTitle || 'Sign in to the dashboard'
                     : mode === 'signup'
-                      ? 'Create a staff account'
+                      ? 'Create an account'
                       : 'Reset your password'}
                 </h1>
                 <p className="text-sm text-[#596B70] leading-relaxed">
                   {mode === 'signin'
-                    ? 'Enter your email and password to manage leads, appointments, AI conversations, and automations.'
+                    ? portalSubtitle ||
+                      'Enter your email and password to manage leads, appointments, AI conversations, and automations.'
                     : mode === 'signup'
                       ? 'Register with your email address. We will send a verification link before granting access.'
                       : 'Enter your account email and we will send you a password reset link.'}
                 </p>
               </div>
 
-              {mode !== 'reset' ? (
+              {mode !== 'reset' && allowSignUp && onSignUp ? (
                 <div className="grid grid-cols-2 p-1 bg-[#FAF9F5] border border-[#E4E9E5] rounded-lg">
                   <button
                     type="button"
@@ -366,11 +425,26 @@ export function AuthGate({
                   </button>
                 ) : null}
               </form>
+              {!allowSignUp && mode === 'signin' ? (
+                <p className="text-[11px] text-[#596B70] text-center leading-relaxed bg-[#FAF9F5] border border-[#E4E9E5] rounded-lg px-3 py-2">
+                  Accounts are created by the clinic administrator. Self-registration is disabled to protect patient privacy.
+                </p>
+              ) : null}
             </>
           )}
 
-          <div className="pt-4 border-t border-[#E4E9E5] flex items-center justify-between text-xs text-[#596B70]">
-            <span>Looking for the public clinic?</span>
+          <div className="pt-4 border-t border-[#E4E9E5] flex flex-wrap items-center justify-between gap-2 text-xs text-[#596B70]">
+            {switchPortalLabel && onSwitchPortal ? (
+              <button
+                type="button"
+                onClick={onSwitchPortal}
+                className="text-[#164E52] font-medium hover:underline cursor-pointer"
+              >
+                {switchPortalLabel}
+              </button>
+            ) : (
+              <span>Looking for the public clinic?</span>
+            )}
             <button
               type="button"
               onClick={onOpenHome || onOpenBookingPage}

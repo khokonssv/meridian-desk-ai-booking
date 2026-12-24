@@ -10,6 +10,7 @@ export type StaticPublicRoute =
   | '/privacy'
   | '/terms'
   | '/book-appointment'
+  | '/doctor'
   | '/admin';
 
 export type PublicRoute =

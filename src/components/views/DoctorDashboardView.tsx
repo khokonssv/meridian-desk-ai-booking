@@ -1,9 +1,8 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Stethoscope,
   Plus,
   Search,
-  Calendar,
   Clock,
   CheckCircle2,
   AlertCircle,
@@ -17,20 +16,41 @@ import {
   CalendarCheck,
   Camera,
   UserCheck,
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Mail,
+  MessageSquare,
+  RefreshCw,
+  Send,
+  ShieldCheck,
 } from 'lucide-react';
 import { DENTAL_SERVICE_CATALOG } from '../../data/clinicContent';
 import { PREFERRED_TIME_SLOTS } from '../../data/defaultConfig';
 import { bookAppointmentViaN8n, checkAppointmentAvailability, stopFollowupViaN8n } from '../../lib/api';
 import {
+  createDoctorMessage,
   createDoctorSlot,
+  createDoctorUserProfile,
   deleteDoctor,
   deleteDoctorSlot,
   recordAutomationLog,
   saveDoctor,
   updateAppointment,
+  updateDoctorLoginLink,
+  updateDoctorMessageStatus,
   updateDoctorSchedule,
   updateLead,
+  updateTeamMemberRole,
 } from '../../lib/dataService';
+import {
+  FIREBASE_AUTH_DOMAIN,
+  mapAuthError,
+  provisionDoctorAuthAccount,
+  sendPasswordReset,
+} from '../../lib/firebase';
 import {
   DEFAULT_DOCTOR_WORKING_HOURS,
   DOCTOR_CATEGORIES,
@@ -50,9 +70,14 @@ import {
 } from '../../lib/formatters';
 import { compressDoctorAvatar, getDoctorInitials } from '../../lib/imageUtils';
 import { StatusLabel } from '../StatusLabel';
+import { ClinicDatePicker } from '../ui/ClinicDatePicker';
+import { ClinicSelect } from '../ui/ClinicSelect';
 import type {
   AppointmentRecord,
   AppointmentStatus,
+  DoctorMessageCategory,
+  DoctorMessageRecord,
+  DoctorMessageStatus,
   DoctorRecord,
   DoctorSlotRecord,
   DoctorWorkingHour,
@@ -66,16 +91,29 @@ import type {
 interface Props {
   doctors: DoctorRecord[];
   doctorSlots: DoctorSlotRecord[];
+  doctorMessages: DoctorMessageRecord[];
   leads: LeadRecord[];
   appointments: AppointmentRecord[];
   publicSettings: PublicSettings;
   teamMembers: UserProfile[];
   currentUserUid: string;
+  currentUserName: string;
   userRole: UserRole;
   initialDoctorId?: string;
+  initialTab?: 'appointments' | 'leads' | 'messages' | 'schedules';
+  openMessagesSignal?: number;
+  onOpenDoctorPortal?: () => void;
   onRefresh: () => Promise<void>;
   onToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
+
+const MESSAGE_CATEGORIES: DoctorMessageCategory[] = [
+  'Patient Update',
+  'Follow-up Request',
+  'Reschedule Request',
+  'Lab / Referral',
+  'General Note',
+];
 
 const LEAD_STATUSES: LeadStatus[] = [
   'New',
@@ -97,21 +135,46 @@ const APPT_STATUSES: AppointmentStatus[] = [
 export function DoctorDashboardView({
   doctors,
   doctorSlots,
+  doctorMessages,
   leads,
   appointments,
   publicSettings,
   teamMembers,
   currentUserUid,
+  currentUserName,
   userRole,
   initialDoctorId,
+  initialTab,
+  openMessagesSignal,
+  onOpenDoctorPortal,
   onRefresh,
   onToast,
 }: Props) {
   const [selectedDoctorId, setSelectedDoctorId] = useState<string>(initialDoctorId || 'all');
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
-  const [activeTab, setActiveTab] = useState<'appointments' | 'leads' | 'schedules'>('appointments');
+  const [activeTab, setActiveTab] = useState<'appointments' | 'leads' | 'messages' | 'schedules'>(
+    initialTab || 'appointments',
+  );
   const [search, setSearch] = useState('');
   const [scheduleDate, setScheduleDate] = useState(getTodayIso());
+
+  useEffect(() => {
+    if (openMessagesSignal && openMessagesSignal > 0) {
+      setActiveTab('messages');
+      setSelectedDoctorId('all');
+      setMsgFilter('from-doctor');
+    }
+  }, [openMessagesSignal]);
+
+  // Staff <-> Doctor exchange state
+  const [msgFilter, setMsgFilter] = useState<'all' | 'from-doctor' | 'sent'>('all');
+  const [staffMsgDoctorId, setStaffMsgDoctorId] = useState('');
+  const [staffMsgCategory, setStaffMsgCategory] = useState<DoctorMessageCategory>('Patient Update');
+  const [staffMsgPatientKey, setStaffMsgPatientKey] = useState('');
+  const [staffMsgSubject, setStaffMsgSubject] = useState('');
+  const [staffMsgBody, setStaffMsgBody] = useState('');
+  const [sendingStaffMsg, setSendingStaffMsg] = useState(false);
+  const [updatingMsgId, setUpdatingMsgId] = useState('');
 
   // Availability quick-checker inside Doctor Dashboard
   const [checkTime, setCheckTime] = useState('10:00 AM');
@@ -147,6 +210,17 @@ export function DoctorDashboardView({
   const [docDuration, setDocDuration] = useState(60);
   const [docActive, setDocActive] = useState(true);
   const [docLinkedUid, setDocLinkedUid] = useState('');
+  const [docCreateLogin, setDocCreateLogin] = useState(false);
+  const [docLoginEmail, setDocLoginEmail] = useState('');
+  const [docLoginPassword, setDocLoginPassword] = useState('');
+  const [showDocPassword, setShowDocPassword] = useState(false);
+  const [sendingReset, setSendingReset] = useState(false);
+  const [editingLoginEmail, setEditingLoginEmail] = useState(false);
+  const [newDoctorEmail, setNewDoctorEmail] = useState('');
+  const [newDoctorPassword, setNewDoctorPassword] = useState('');
+  const [showNewDocPassword, setShowNewDocPassword] = useState(false);
+  const [sendResetOnEmailUpdate, setSendResetOnEmailUpdate] = useState(false);
+  const [updatingDoctorEmail, setUpdatingDoctorEmail] = useState(false);
   const [docPhotoUrl, setDocPhotoUrl] = useState('');
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -271,6 +345,125 @@ export function DoctorDashboardView({
     });
   }, [leads, selectedDoctorId, search]);
 
+  const unreadDoctorMessages = useMemo(
+    () => doctorMessages.filter((m) => m.senderRole === 'doctor' && m.status === 'Sent').length,
+    [doctorMessages],
+  );
+
+  const scopedMessages = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return doctorMessages.filter((m) => {
+      if (selectedDoctorId !== 'all' && selectedDoctorId !== 'unassigned' && m.doctorId !== selectedDoctorId) {
+        return false;
+      }
+      if (msgFilter === 'from-doctor' && m.senderRole !== 'doctor') return false;
+      if (msgFilter === 'sent' && m.senderRole !== 'staff') return false;
+      if (!q) return true;
+      return (
+        m.subject.toLowerCase().includes(q) ||
+        m.body.toLowerCase().includes(q) ||
+        m.doctorName.toLowerCase().includes(q) ||
+        m.patientName.toLowerCase().includes(q)
+      );
+    });
+  }, [doctorMessages, selectedDoctorId, msgFilter, search]);
+
+  const targetMsgDoctorId =
+    staffMsgDoctorId ||
+    (selectedDoctorId !== 'all' && selectedDoctorId !== 'unassigned'
+      ? selectedDoctorId
+      : doctors[0]?.doctorId || '');
+
+  const staffMsgPatientOptions = useMemo(() => {
+    const targetDoc = doctors.find((d) => d.doctorId === targetMsgDoctorId);
+    if (!targetDoc) return [];
+    const items: Array<{ value: string; label: string; description: string; patientName: string; appointmentId: string; leadId: string }> = [];
+    for (const a of appointments) {
+      if (a.doctorId === targetDoc.doctorId) {
+        items.push({
+          value: `appt:${a.appointmentId}`,
+          label: `${a.fullName} — ${a.service}`,
+          description: `${formatIsoDateDisplay(a.preferredDate)} · ${a.preferredTime}`,
+          patientName: a.fullName,
+          appointmentId: a.appointmentId,
+          leadId: a.leadId,
+        });
+      }
+    }
+    for (const l of leads) {
+      if (l.doctorId === targetDoc.doctorId && !appointments.some((a) => a.leadId === l.leadId)) {
+        items.push({
+          value: `lead:${l.leadId}`,
+          label: `${l.fullName} — ${l.service}`,
+          description: 'Assigned lead inquiry',
+          patientName: l.fullName,
+          appointmentId: '',
+          leadId: l.leadId,
+        });
+      }
+    }
+    return items;
+  }, [doctors, appointments, leads, targetMsgDoctorId]);
+
+  async function handleSendStaffMessage(e: React.FormEvent) {
+    e.preventDefault();
+    const targetDoc = doctors.find((d) => d.doctorId === targetMsgDoctorId);
+    if (!targetDoc) {
+      onToast('error', 'Select a doctor', 'Choose which doctor should receive this update.');
+      return;
+    }
+    if (!staffMsgSubject.trim() || !staffMsgBody.trim()) {
+      onToast('error', 'Missing details', 'Enter both a subject and message.');
+      return;
+    }
+    const matchedPatient = staffMsgPatientOptions.find((p) => p.value === staffMsgPatientKey);
+    setSendingStaffMsg(true);
+    try {
+      await createDoctorMessage({
+        doctorId: targetDoc.doctorId,
+        doctorName: targetDoc.name,
+        senderRole: 'staff',
+        senderUid: currentUserUid,
+        senderName: currentUserName || 'Clinic Staff',
+        category: staffMsgCategory,
+        subject: staffMsgSubject.trim(),
+        body: staffMsgBody.trim(),
+        patientName: matchedPatient?.patientName || '',
+        appointmentId: matchedPatient?.appointmentId || '',
+        leadId: matchedPatient?.leadId || '',
+      });
+      setStaffMsgSubject('');
+      setStaffMsgBody('');
+      setStaffMsgPatientKey('');
+      onToast('success', `Sent to ${targetDoc.name}`, 'The doctor can now view this inside their Doctor Portal.');
+      await onRefresh();
+    } catch (err) {
+      onToast(
+        'error',
+        'Could not send update',
+        err instanceof Error ? err.message : undefined,
+      );
+    } finally {
+      setSendingStaffMsg(false);
+    }
+  }
+
+  async function handleStaffMsgStatus(messageId: string, status: DoctorMessageStatus) {
+    setUpdatingMsgId(messageId);
+    try {
+      await updateDoctorMessageStatus(messageId, status);
+      await onRefresh();
+    } catch (err) {
+      onToast(
+        'error',
+        'Could not update message status',
+        err instanceof Error ? err.message : undefined,
+      );
+    } finally {
+      setUpdatingMsgId('');
+    }
+  }
+
   const summaryKpis = useMemo(() => {
     const pending = scopedAppointments.filter((a) =>
       ['Requested', 'Pending Confirmation', 'Rescheduled'].includes(a.status),
@@ -329,6 +522,15 @@ export function DoctorDashboardView({
     setDocDuration(60);
     setDocActive(true);
     setDocLinkedUid('');
+    setDocCreateLogin(true);
+    setDocLoginEmail('');
+    setDocLoginPassword('');
+    setShowDocPassword(false);
+    setEditingLoginEmail(false);
+    setNewDoctorEmail('');
+    setNewDoctorPassword('');
+    setShowNewDocPassword(false);
+    setSendResetOnEmailUpdate(false);
     setDocPhotoUrl('');
     setDocCategories(['Preventive & General']);
     setDocServices([]);
@@ -347,6 +549,15 @@ export function DoctorDashboardView({
     setDocDuration(doctor.slotDurationMinutes || 60);
     setDocActive(doctor.active);
     setDocLinkedUid(doctor.linkedUid || '');
+    setDocCreateLogin(false);
+    setDocLoginEmail(doctor.loginEmail || '');
+    setDocLoginPassword('');
+    setShowDocPassword(false);
+    setEditingLoginEmail(false);
+    setNewDoctorEmail('');
+    setNewDoctorPassword('');
+    setShowNewDocPassword(false);
+    setSendResetOnEmailUpdate(false);
     setDocPhotoUrl(doctor.photoUrl || '');
     setDocCategories(getDoctorCategories(doctor));
     setDocServices(doctor.services || []);
@@ -356,6 +567,154 @@ export function DoctorDashboardView({
         : DEFAULT_DOCTOR_WORKING_HOURS.map((h) => ({ ...h })),
     );
     setDoctorModalOpen(true);
+  }
+
+  function generateTempPassword(): string {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*';
+    const bytes = new Uint8Array(14);
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+  }
+
+  async function handleSendDoctorResetEmail(email: string) {
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+      onToast('error', 'No valid login email', 'Enter or link a valid email address for this doctor account.');
+      return;
+    }
+    setSendingReset(true);
+    try {
+      await sendPasswordReset(cleanEmail);
+      onToast('success', 'Password reset link sent', `Sent a reset link to ${cleanEmail}.`);
+    } catch (err) {
+      onToast('error', 'Could not send reset link', mapAuthError(err));
+    } finally {
+      setSendingReset(false);
+    }
+  }
+
+  async function handleCopyDoctorPortalLink() {
+    const url = `${window.location.origin}/doctor`;
+    try {
+      await navigator.clipboard.writeText(url);
+      onToast('success', 'Doctor Portal link copied', url);
+    } catch {
+      onToast('info', 'Doctor Portal URL', url);
+    }
+  }
+
+  function buildDoctorPortalMailto(email: string, doctorName: string): string | null {
+    const cleanEmail = email.trim();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) return null;
+    const portalUrl = `${window.location.origin}/doctor`;
+    const subject = `Your ${publicSettings.businessName || 'Clinic'} Doctor Portal Access`;
+    const body = [
+      `Hello ${doctorName || 'Doctor'},`,
+      '',
+      `You can access your private Doctor Portal here:`,
+      portalUrl,
+      '',
+      `Sign in with this email address: ${cleanEmail}`,
+      `If you need to set or reset your password, use the "Forgot password?" link on the sign-in screen.`,
+    ].join('\n');
+    return `mailto:${encodeURIComponent(cleanEmail)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  }
+
+  async function handleUpdateDoctorLoginEmail() {
+    if (userRole !== 'admin' || !editingDoctor) return;
+    const cleanNewEmail = newDoctorEmail.trim();
+    const currentEmail = (
+      teamMembers.find((m) => m.uid === docLinkedUid)?.email ||
+      docLoginEmail ||
+      editingDoctor.loginEmail ||
+      ''
+    ).trim();
+
+    if (!cleanNewEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanNewEmail)) {
+      onToast('error', 'Valid email required', 'Enter a valid new email address for this doctor.');
+      return;
+    }
+    if (cleanNewEmail.toLowerCase() === currentEmail.toLowerCase()) {
+      onToast('info', 'Same email address', 'Enter a different email address to switch login accounts, or use Send Reset Link.');
+      return;
+    }
+    if (newDoctorPassword.length < 6) {
+      onToast('error', 'Password too short', 'Set a temporary password of at least 6 characters (or click Generate).');
+      return;
+    }
+
+    const prevUid = docLinkedUid;
+    setUpdatingDoctorEmail(true);
+    try {
+      const provisioned = await provisionDoctorAuthAccount(
+        docName.trim() || editingDoctor.name,
+        cleanNewEmail,
+        newDoctorPassword,
+      );
+      await createDoctorUserProfile({
+        uid: provisioned.uid,
+        name: docName.trim() || editingDoctor.name,
+        email: provisioned.email,
+        doctorId: editingDoctor.doctorId,
+      });
+      await updateDoctorLoginLink(editingDoctor.doctorId, provisioned.uid, provisioned.email);
+
+      // Immediately revoke the previous non-admin account's link to this doctor's patient records
+      if (prevUid && prevUid !== provisioned.uid) {
+        const prevMember = teamMembers.find((m) => m.uid === prevUid);
+        if (prevMember && prevMember.role !== 'admin') {
+          await updateTeamMemberRole(prevUid, prevMember.name, prevMember.role, '').catch(() => null);
+        }
+      }
+
+      let resetSent = false;
+      let resetError = '';
+      if (sendResetOnEmailUpdate) {
+        try {
+          await sendPasswordReset(provisioned.email);
+          resetSent = true;
+        } catch (resetErr) {
+          resetSent = false;
+          resetError = mapAuthError(resetErr);
+        }
+      }
+
+      setDocLinkedUid(provisioned.uid);
+      setDocLoginEmail(provisioned.email);
+      setEditingDoctor((prev) =>
+        prev ? { ...prev, linkedUid: provisioned.uid, loginEmail: provisioned.email } : prev,
+      );
+      setNewDoctorPassword('');
+      setNewDoctorEmail('');
+      setEditingLoginEmail(false);
+      const senderHint = FIREBASE_AUTH_DOMAIN ? `noreply@${FIREBASE_AUTH_DOMAIN}` : 'Firebase';
+      if (!provisioned.verificationSent) {
+        onToast(
+          'error',
+          'Email updated, but link failed to send',
+          `Account switched to ${provisioned.email}, but Firebase could not send the verification email: ${provisioned.verificationError || 'Please try Resend Verification Email on /doctor.'}`,
+        );
+      } else if (sendResetOnEmailUpdate && !resetSent) {
+        onToast(
+          'info',
+          'Verification sent; reset link skipped',
+          `Verification email sent to ${provisioned.email} (check Spam/Junk from ${senderHint}). Password reset could not be sent: ${resetError}`,
+        );
+      } else {
+        onToast(
+          'success',
+          'Doctor email updated & link sent',
+          resetSent
+            ? `Verification and password setup links were requested for ${provisioned.email}. Check Spam/Junk for ${senderHint}.`
+            : `Verification link requested for ${provisioned.email}. Ask the doctor to check Spam/Junk for ${senderHint}.`,
+        );
+      }
+      await onRefresh();
+    } catch (err) {
+      onToast('error', 'Could not update doctor email', mapAuthError(err));
+    } finally {
+      setUpdatingDoctorEmail(false);
+    }
   }
 
   async function handleSaveDoctor(e: React.FormEvent) {
@@ -374,6 +733,20 @@ export function DoctorDashboardView({
       );
       return;
     }
+
+    const shouldProvisionLogin = canFullEdit && docCreateLogin && !docLinkedUid;
+    if (shouldProvisionLogin) {
+      const cleanEmail = docLoginEmail.trim();
+      if (!cleanEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+        onToast('error', 'Valid email required', 'Enter a valid email address for the doctor login account.');
+        return;
+      }
+      if (docLoginPassword.length < 6) {
+        onToast('error', 'Password too short', 'Doctor password must be at least 6 characters.');
+        return;
+      }
+    }
+
     const isNew = !editingDoctor;
     const slug = docName
       .toLowerCase()
@@ -385,6 +758,34 @@ export function DoctorDashboardView({
     setSavingDoctor(true);
     try {
       if (canFullEdit) {
+        let finalLinkedUid = docLinkedUid;
+        let finalLoginEmail =
+          teamMembers.find((m) => m.uid === docLinkedUid)?.email ||
+          docLoginEmail ||
+          editingDoctor?.loginEmail ||
+          '';
+
+        let provisionedVerification: { sent: boolean; error?: string } | null = null;
+        if (shouldProvisionLogin) {
+          const provisioned = await provisionDoctorAuthAccount(
+            docName.trim(),
+            docLoginEmail.trim(),
+            docLoginPassword,
+          );
+          finalLinkedUid = provisioned.uid;
+          finalLoginEmail = provisioned.email;
+          provisionedVerification = {
+            sent: provisioned.verificationSent,
+            error: provisioned.verificationError,
+          };
+          await createDoctorUserProfile({
+            uid: provisioned.uid,
+            name: docName.trim(),
+            email: provisioned.email,
+            doctorId,
+          });
+        }
+
         await saveDoctor(
           {
             doctorId,
@@ -400,10 +801,32 @@ export function DoctorDashboardView({
             services: docServices,
             photoUrl: docPhotoUrl,
             workingHours: docHours,
-            linkedUid: docLinkedUid,
+            linkedUid: finalLinkedUid,
+            loginEmail: finalLinkedUid ? finalLoginEmail : '',
           },
           isNew,
         );
+
+        setDocLoginPassword('');
+        setDoctorModalOpen(false);
+        if (shouldProvisionLogin) {
+          const senderHint = FIREBASE_AUTH_DOMAIN ? `noreply@${FIREBASE_AUTH_DOMAIN}` : 'Firebase';
+          if (provisionedVerification && !provisionedVerification.sent) {
+            onToast(
+              'error',
+              'Doctor created, but email failed to send',
+              `Account ${finalLoginEmail} was created, but Firebase did not send the verification email: ${provisionedVerification.error || 'Have the doctor click Resend Verification Email on /doctor.'}`,
+            );
+          } else {
+            onToast(
+              'success',
+              isNew ? 'Doctor & login account created' : 'Doctor login account created',
+              `Verification link sent to ${finalLoginEmail}. Check Spam/Junk for ${senderHint}.`,
+            );
+          }
+        } else {
+          onToast('success', isNew ? 'Doctor added' : 'Doctor profile updated');
+        }
       } else if (editingDoctor) {
         await updateDoctorSchedule(editingDoctor.doctorId, {
           workingHours: docHours,
@@ -413,13 +836,13 @@ export function DoctorDashboardView({
           bio: docBio.trim(),
           photoUrl: docPhotoUrl,
         });
+        setDoctorModalOpen(false);
+        onToast('success', 'Doctor profile updated');
       }
-      setDoctorModalOpen(false);
-      onToast('success', isNew ? 'Doctor added' : 'Doctor profile updated');
       await onRefresh();
       if (isNew) setSelectedDoctorId(doctorId);
     } catch (err) {
-      onToast('error', 'Could not save doctor', err instanceof Error ? err.message : undefined);
+      onToast('error', 'Could not save doctor', mapAuthError(err));
     } finally {
       setSavingDoctor(false);
     }
@@ -743,27 +1166,50 @@ export function DoctorDashboardView({
   return (
     <div className="space-y-6">
       {/* Header / Doctor Actions */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <div className="p-2.5 bg-blue-50 text-blue-600 rounded-lg shrink-0">
+      <div className="bg-white border border-[#E4E9E5] rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
+        <div className="flex items-start gap-3.5">
+          <div className="p-2.5 bg-[#DCEAE3]/60 text-[#164E52] border border-[#DDE4DF] rounded-xl shrink-0">
             <Stethoscope className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-base font-semibold text-slate-900">
+            <h2 className="text-base font-semibold text-[#103B3E]">
               Doctor Schedules &amp; Transferred Patients
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5 leading-relaxed max-w-2xl">
+            <p className="text-xs text-[#596B70] mt-0.5 leading-relaxed max-w-2xl">
               Manage doctor working hours, check slot availability, and view patient inquiries
               transferred directly from the public booking page.
             </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {userRole === 'admin' ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleCopyDoctorPortalLink()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-[#DDE4DF] bg-white text-[#103B3E] rounded-xl hover:bg-[#FAF9F5] transition-colors cursor-pointer"
+                title="Copy Doctor Portal login URL"
+              >
+                <Copy className="w-3.5 h-3.5 text-[#164E52]" />
+                Copy /doctor Link
+              </button>
+              {onOpenDoctorPortal ? (
+                <button
+                  type="button"
+                  onClick={onOpenDoctorPortal}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-[#DDE4DF] bg-[#DCEAE3]/45 text-[#164E52] rounded-xl hover:bg-[#DCEAE3]/80 transition-colors cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Doctor Portal
+                </button>
+              ) : null}
+            </>
+          ) : null}
           {myDoctor ? (
             <button
               type="button"
               onClick={() => setSelectedDoctorId(myDoctor.doctorId)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border border-blue-200 bg-blue-50 text-blue-700 rounded-lg hover:bg-blue-100 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border border-[#DDE4DF] bg-[#DCEAE3]/45 text-[#164E52] rounded-xl hover:bg-[#DCEAE3]/80 transition-colors cursor-pointer"
             >
               <UserCheck className="w-3.5 h-3.5" />
               My Schedule
@@ -773,7 +1219,7 @@ export function DoctorDashboardView({
             <button
               type="button"
               onClick={openAddDoctorModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] transition-colors cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               Add Doctor
@@ -784,15 +1230,15 @@ export function DoctorDashboardView({
 
       {/* Empty State — No Doctors Configured Yet */}
       {doctors.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
-          <div className="mx-auto w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center text-slate-500">
+        <div className="bg-white border border-[#E4E9E5] rounded-2xl p-10 text-center space-y-4">
+          <div className="mx-auto w-12 h-12 rounded-full bg-[#DCEAE3]/60 border border-[#DDE4DF] flex items-center justify-center text-[#164E52]">
             <Stethoscope className="w-6 h-6" />
           </div>
           <div className="space-y-1 max-w-lg mx-auto">
-            <h3 className="text-base font-semibold text-slate-900">
+            <h3 className="text-base font-semibold text-[#103B3E]">
               No doctors added yet
             </h3>
-            <p className="text-sm text-slate-600">
+            <p className="text-sm text-[#596B70]">
               Add your clinic&apos;s doctors and working hours so patients can choose a doctor during
               booking and have their availability checked automatically.
             </p>
@@ -802,7 +1248,7 @@ export function DoctorDashboardView({
               <button
                 type="button"
                 onClick={openAddDoctorModal}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] transition-colors cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
                 Add First Doctor
@@ -811,14 +1257,14 @@ export function DoctorDashboardView({
                 type="button"
                 disabled={seedingDoctors}
                 onClick={() => void handleAddSampleDoctors()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium border border-[#DDE4DF] text-[#103B3E] rounded-xl hover:bg-[#FAF9F5] disabled:opacity-60 transition-colors cursor-pointer"
               >
                 {seedingDoctors ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
                 Add 3 Sample Doctors
               </button>
             </div>
           ) : (
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-[#596B70]">
               Ask an administrator to configure doctor profiles.
             </p>
           )}
@@ -827,40 +1273,43 @@ export function DoctorDashboardView({
         <>
           {/* Category Filter Bar */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5">
               <label
                 htmlFor="doc-cat-filter"
-                className="text-xs font-medium text-slate-600 whitespace-nowrap"
+                className="text-xs font-medium text-[#596B70] whitespace-nowrap"
               >
-                Filter by category:
+                Filter by category
               </label>
-              <select
+              <ClinicSelect
                 id="doc-cat-filter"
+                size="sm"
                 value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-              >
-                <option value="All">All Categories ({doctors.length})</option>
-                {DOCTOR_CATEGORIES.map((cat) => {
-                  const count = doctors.filter((d) => getDoctorCategories(d).includes(cat)).length;
-                  return (
-                    <option key={cat} value={cat}>
-                      {cat} ({count})
-                    </option>
-                  );
-                })}
-                {doctors.some((d) => getDoctorCategories(d).length === 0) ? (
-                  <option value="Uncategorized">
-                    Uncategorized ({doctors.filter((d) => getDoctorCategories(d).length === 0).length})
-                  </option>
-                ) : null}
-              </select>
+                onChange={setCategoryFilter}
+                className="min-w-[190px]"
+                options={[
+                  { value: 'All', label: 'All Categories', badge: `${doctors.length}` },
+                  ...DOCTOR_CATEGORIES.map((cat) => ({
+                    value: cat,
+                    label: cat,
+                    badge: `${doctors.filter((d) => getDoctorCategories(d).includes(cat)).length}`,
+                  })),
+                  ...(doctors.some((d) => getDoctorCategories(d).length === 0)
+                    ? [
+                        {
+                          value: 'Uncategorized',
+                          label: 'Uncategorized',
+                          badge: `${doctors.filter((d) => getDoctorCategories(d).length === 0).length}`,
+                        },
+                      ]
+                    : []),
+                ]}
+              />
             </div>
             {categoryFilter !== 'All' ? (
               <button
                 type="button"
                 onClick={() => setCategoryFilter('All')}
-                className="text-xs font-medium text-blue-700 hover:underline self-start sm:self-auto cursor-pointer"
+                className="text-xs font-medium text-[#164E52] hover:text-[#103B3E] hover:underline self-start sm:self-auto cursor-pointer"
               >
                 Clear filter
               </button>
@@ -872,15 +1321,17 @@ export function DoctorDashboardView({
             <button
               type="button"
               onClick={() => setSelectedDoctorId('all')}
-              className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+              className={`text-left p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between ${
                 selectedDoctorId === 'all'
-                  ? 'border-blue-600 bg-blue-50/40'
-                  : 'border-slate-200 bg-white hover:border-slate-300'
+                  ? 'border-[#164E52] bg-[#DCEAE3]/35 ring-1 ring-[#164E52]/20'
+                  : 'border-[#E4E9E5] bg-white hover:border-[#C7D3CC]'
               }`}
             >
-              <p className="text-xs text-slate-500 font-medium">Overview</p>
-              <p className="text-sm font-semibold text-slate-900 mt-1">All Doctors</p>
-              <p className="text-xs text-slate-500 mt-2 tabular-nums">
+              <div>
+                <p className="text-[11px] text-[#596B70] font-medium uppercase tracking-wider">Overview</p>
+                <p className="text-sm font-semibold text-[#103B3E] mt-1">All Doctors</p>
+              </div>
+              <p className="text-xs text-[#596B70] mt-3 pt-2.5 border-t border-[#E4E9E5]/80 tabular-nums">
                 {doctors.filter((d) => d.active).length} active · {appointments.length} total visits
               </p>
             </button>
@@ -909,66 +1360,79 @@ export function DoctorDashboardView({
                       setSelectedDoctorId(doctor.doctorId);
                     }
                   }}
-                  className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+                  className={`text-left p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between ${
                     isSelected
-                      ? 'border-blue-600 bg-blue-50/40'
-                      : 'border-slate-200 bg-white hover:border-slate-300'
+                      ? 'border-[#164E52] bg-[#DCEAE3]/35 ring-1 ring-[#164E52]/20'
+                      : 'border-[#E4E9E5] bg-white hover:border-[#C7D3CC]'
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      {doctor.photoUrl ? (
-                        <img
-                          src={doctor.photoUrl}
-                          alt={doctor.name}
-                          className="w-9 h-9 rounded-full object-cover border border-slate-200 shrink-0"
-                        />
-                      ) : (
-                        <div className="w-9 h-9 rounded-full bg-slate-100 border border-slate-200 text-slate-600 text-xs font-semibold flex items-center justify-center shrink-0">
-                          {getDoctorInitials(doctor.name)}
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {doctor.photoUrl ? (
+                          <img
+                            src={doctor.photoUrl}
+                            alt={doctor.name}
+                            className="w-10 h-10 rounded-full object-cover border border-[#DDE4DF] ring-2 ring-[#FAF9F5] shrink-0"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-full bg-[#DCEAE3]/70 border border-[#DDE4DF] text-[#164E52] text-xs font-semibold flex items-center justify-center shrink-0">
+                            {getDoctorInitials(doctor.name)}
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[#103B3E] truncate">
+                            {doctor.name}
+                          </p>
+                          <p className="text-xs text-[#596B70] truncate">
+                            {doctor.specialty}
+                          </p>
                         </div>
-                      )}
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-slate-900 truncate">
-                          {doctor.name}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate">
-                          {doctor.specialty}
-                        </p>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span
+                          className={`text-[11px] font-medium ${
+                            doctor.active ? 'text-[#164E52]' : 'text-slate-400'
+                          }`}
+                        >
+                          {doctor.active ? 'Active' : 'Paused'}
+                        </span>
+                        {canEdit ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEditDoctorModal(doctor);
+                            }}
+                            className="p-1 text-[#596B70] hover:text-[#164E52] hover:bg-[#FAF9F5] rounded-lg transition-colors cursor-pointer"
+                            aria-label={`Edit ${doctor.name}`}
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <span
-                        className={`text-[11px] font-medium ${
-                          doctor.active ? 'text-emerald-700' : 'text-slate-400'
-                        }`}
-                      >
-                        {doctor.active ? 'Active' : 'Paused'}
-                      </span>
-                      {canEdit ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openEditDoctorModal(doctor);
-                          }}
-                          className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
-                          aria-label={`Edit ${doctor.name}`}
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                      ) : null}
-                    </div>
+                    <p className="mt-2 text-[11px] font-medium text-[#164E52]/85 truncate">
+                      {docCats.length > 0 ? docCats.join(' · ') : 'Uncategorized'}
+                    </p>
                   </div>
-                  <p className="mt-1.5 text-[11px] text-blue-700/90 truncate">
-                    {docCats.length > 0 ? docCats.join(' · ') : 'Uncategorized'}
-                  </p>
-                  <div className="mt-2 flex items-center gap-3 text-[11px] text-slate-600 tabular-nums">
-                    <span>{stats.today} today</span>
-                    <span>·</span>
-                    <span>{stats.pending} pending</span>
-                    <span>·</span>
-                    <span>{stats.leads} leads</span>
+                  <div className="mt-2.5 pt-2.5 border-t border-[#E4E9E5]/80 flex items-center justify-between gap-2 text-[11px] text-[#596B70] tabular-nums">
+                    <div className="flex items-center gap-2">
+                      <span>{stats.today} today</span>
+                      <span>·</span>
+                      <span>{stats.pending} pending</span>
+                      <span>·</span>
+                      <span>{stats.leads} leads</span>
+                    </div>
+                    {doctor.linkedUid ? (
+                      <span
+                        className="inline-flex items-center gap-1 text-[10px] font-medium text-[#164E52]"
+                        title={doctor.loginEmail || 'Doctor portal account linked'}
+                      >
+                        <ShieldCheck className="w-3 h-3" />
+                        Login
+                      </span>
+                    ) : null}
                   </div>
                 </div>
               );
@@ -977,15 +1441,17 @@ export function DoctorDashboardView({
             <button
               type="button"
               onClick={() => setSelectedDoctorId('unassigned')}
-              className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+              className={`text-left p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between ${
                 selectedDoctorId === 'unassigned'
-                  ? 'border-amber-500 bg-amber-50/40'
-                  : 'border-slate-200 bg-white hover:border-slate-300'
+                  ? 'border-[#C4A46B] bg-[#FAF4E8] ring-1 ring-[#C4A46B]/30'
+                  : 'border-[#E4E9E5] bg-white hover:border-[#C7D3CC]'
               }`}
             >
-              <p className="text-xs text-amber-700 font-medium">Needs Assignment</p>
-              <p className="text-sm font-semibold text-slate-900 mt-1">Unassigned Queue</p>
-              <p className="text-xs text-slate-500 mt-2 tabular-nums">
+              <div>
+                <p className="text-[11px] text-[#9A7A40] font-medium uppercase tracking-wider">Needs Assignment</p>
+                <p className="text-sm font-semibold text-[#103B3E] mt-1">Unassigned Queue</p>
+              </div>
+              <p className="text-xs text-[#596B70] mt-3 pt-2.5 border-t border-[#E4E9E5]/80 tabular-nums">
                 {appointments.filter((a) => !a.doctorId).length} appts ·{' '}
                 {leads.filter((l) => !l.doctorId).length} leads
               </p>
@@ -995,88 +1461,86 @@ export function DoctorDashboardView({
       )}
 
       {/* KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
         {[
           { label: 'Transferred Leads', value: summaryKpis.assignedLeads },
           { label: 'Total Visits', value: summaryKpis.totalAppts },
           { label: "Today's Visits", value: summaryKpis.todayCount },
           { label: 'Pending Requests', value: summaryKpis.pending },
           { label: 'Confirmed', value: summaryKpis.confirmed },
-          { label: 'Reserved / Blocked Slots', value: summaryKpis.busySlots },
+          { label: 'Reserved / Blocked', value: summaryKpis.busySlots },
         ].map((item) => (
-          <div key={item.label} className="bg-white border border-slate-200 rounded-xl p-4">
-            <p className="text-xs text-slate-500">{item.label}</p>
-            <p className="text-2xl font-semibold text-slate-900 tabular-nums mt-2">{item.value}</p>
+          <div key={item.label} className="bg-white border border-[#E4E9E5] rounded-2xl p-4">
+            <p className="text-[11px] font-medium text-[#596B70]">{item.label}</p>
+            <p className="text-2xl font-semibold text-[#103B3E] tabular-nums mt-1.5">{item.value}</p>
           </div>
         ))}
       </div>
 
       {/* Automatic Availability Snapshot when a specific doctor is selected */}
       {activeDoctor ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-5">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 pb-4">
+        <div className="bg-white border border-[#E4E9E5] rounded-2xl p-5 space-y-5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#E4E9E5] pb-4">
             <div className="flex items-start gap-3">
               {activeDoctor.photoUrl ? (
                 <img
                   src={activeDoctor.photoUrl}
                   alt={activeDoctor.name}
-                  className="w-12 h-12 rounded-full object-cover border border-slate-200 shrink-0"
+                  className="w-12 h-12 rounded-full object-cover border border-[#DDE4DF] ring-2 ring-[#FAF9F5] shrink-0"
                 />
               ) : (
-                <div className="w-12 h-12 rounded-full bg-slate-100 border border-slate-200 text-slate-600 text-sm font-semibold flex items-center justify-center shrink-0">
+                <div className="w-12 h-12 rounded-full bg-[#DCEAE3]/70 border border-[#DDE4DF] text-[#164E52] text-sm font-semibold flex items-center justify-center shrink-0">
                   {getDoctorInitials(activeDoctor.name)}
                 </div>
               )}
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-base font-semibold text-slate-900">
+                  <h3 className="text-base font-semibold text-[#103B3E]">
                     {activeDoctor.name}
                     {activeDoctor.title ? `, ${activeDoctor.title}` : ''}
                   </h3>
-                  <span className="text-xs text-slate-500">· {activeDoctor.specialty}</span>
+                  <span className="text-xs text-[#596B70]">· {activeDoctor.specialty}</span>
                 </div>
                 {getDoctorCategories(activeDoctor).length > 0 ? (
-                  <p className="text-xs text-blue-700 mt-0.5">
-                    Categories: {getDoctorCategories(activeDoctor).join(' · ')}
+                  <p className="text-xs font-medium text-[#164E52] mt-0.5">
+                    {getDoctorCategories(activeDoctor).join(' · ')}
                   </p>
                 ) : null}
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-[#596B70] mt-0.5">
                   {activeDoctor.qualification || activeDoctor.bio || 'Manage daily slot availability and blocks.'}
                 </p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <div className="relative">
-                <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="date"
-                  value={scheduleDate}
-                  onChange={(e) => {
-                    setScheduleDate(e.target.value);
-                    setLiveCheckResult(null);
-                  }}
-                  className="pl-8 pr-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
-                />
-              </div>
-              <select
-                value={checkTime}
-                onChange={(e) => {
-                  setCheckTime(e.target.value);
+              <ClinicDatePicker
+                size="sm"
+                align="right"
+                showClear={false}
+                value={scheduleDate}
+                closedDays={activeDoctor.workingHours.filter((h) => h.closed).map((h) => h.day)}
+                onChange={(nextIso) => {
+                  setScheduleDate(nextIso);
                   setLiveCheckResult(null);
                 }}
-                className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
-              >
-                {PREFERRED_TIME_SLOTS.map((slot) => (
-                  <option key={slot} value={slot}>
-                    {slot}
-                  </option>
-                ))}
-              </select>
+                className="w-[148px]"
+              />
+              <ClinicSelect
+                size="sm"
+                align="right"
+                tabular
+                value={checkTime}
+                options={PREFERRED_TIME_SLOTS.map((slot) => ({ value: slot, label: slot }))}
+                onChange={(nextTime) => {
+                  setCheckTime(nextTime);
+                  setLiveCheckResult(null);
+                }}
+                className="w-[116px]"
+              />
               <button
                 type="button"
                 disabled={checkingLive || !localQuickCheck?.available}
                 onClick={() => void handleQuickLiveCheck()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] disabled:opacity-50 transition-colors cursor-pointer"
               >
                 {checkingLive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
                 Verify Google Calendar
@@ -1108,9 +1572,9 @@ export function DoctorDashboardView({
               ) : null}
               {liveCheckResult ? (
                 <div
-                  className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                  className={`p-3 rounded-xl border text-xs flex items-start gap-2 ${
                     liveCheckResult.available
-                      ? 'bg-blue-50 border-blue-200 text-blue-900'
+                      ? 'bg-[#DCEAE3]/50 border-[#164E52]/25 text-[#103B3E]'
                       : 'bg-amber-50 border-amber-200 text-amber-900'
                   }`}
                 >
@@ -1122,15 +1586,15 @@ export function DoctorDashboardView({
 
             <div className="lg:col-span-7 space-y-2.5">
               <div className="flex items-center justify-between">
-                <p className="text-xs font-semibold text-slate-700">
+                <p className="text-xs font-semibold text-[#103B3E]">
                   Day Slots ({activeDoctor.slotDurationMinutes} min) — click to block or release
                 </p>
-                <span className="text-[11px] text-slate-500">
+                <span className="text-[11px] text-[#596B70] tabular-nums">
                   {computedSlots.filter((s) => s.available).length} open / {computedSlots.length} total
                 </span>
               </div>
               {computedSlots.length === 0 ? (
-                <p className="text-xs text-slate-500 bg-slate-50 p-3 rounded-lg">
+                <p className="text-xs text-[#596B70] bg-[#FAF9F5] border border-[#E4E9E5] p-3 rounded-xl">
                   {activeDoctor.name} has no scheduled hours on this day.
                 </p>
               ) : (
@@ -1144,14 +1608,14 @@ export function DoctorDashboardView({
                         type="button"
                         disabled={loadingThis}
                         onClick={() => void handleToggleSlotBlock(slot.label, slot.slot)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
                           slot.status === 'booked'
-                            ? 'bg-blue-50 border-blue-200 text-blue-800'
+                            ? 'bg-[#DCEAE3]/65 border-[#164E52]/30 text-[#103B3E]'
                             : slot.status === 'requested'
-                              ? 'bg-amber-50 border-amber-200 text-amber-800'
+                              ? 'bg-[#FAF4E8] border-[#C4A46B]/50 text-[#7A5E29]'
                               : slot.status === 'blocked'
-                                ? 'bg-slate-200 border-slate-300 text-slate-700'
-                                : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-400 hover:bg-emerald-50/40'
+                                ? 'bg-slate-100 border-slate-300 text-slate-600'
+                                : 'bg-white border-[#DDE4DF] text-[#103B3E] hover:border-[#164E52] hover:bg-[#DCEAE3]/30'
                         }`}
                         title={
                           busy
@@ -1162,7 +1626,7 @@ export function DoctorDashboardView({
                         {busy ? (
                           <Lock className="w-3 h-3" />
                         ) : (
-                          <Unlock className="w-3 h-3 text-emerald-600" />
+                          <Unlock className="w-3 h-3 text-[#164E52]" />
                         )}
                         <span className="tabular-nums">{slot.label}</span>
                         <span className="text-[10px] capitalize opacity-80">
@@ -1179,13 +1643,44 @@ export function DoctorDashboardView({
       ) : null}
 
       {/* Tabs + Search */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-lg w-fit">
+      {unreadDoctorMessages > 0 && activeTab !== 'messages' ? (
+        <div className="bg-[#DCEAE3]/55 border border-[#164E52]/25 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <MessageSquare className="w-4 h-4 text-[#164E52] shrink-0" />
+            <p className="text-xs font-medium text-[#103B3E]">
+              {unreadDoctorMessages === 1
+                ? '1 new message sent from Doctor Portal is waiting for review.'
+                : `${unreadDoctorMessages} new messages sent from Doctor Portal are waiting for review.`}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedDoctorId('all');
+              setMsgFilter('from-doctor');
+              setActiveTab('messages');
+            }}
+            className="px-3 py-1.5 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] whitespace-nowrap cursor-pointer"
+          >
+            View Doctor Updates
+          </button>
+        </div>
+      ) : null}
+
+      <div className="bg-white border border-[#E4E9E5] rounded-2xl overflow-hidden">
+        <div className="p-4 border-b border-[#E4E9E5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-1 bg-[#FAF9F5] border border-[#E4E9E5] p-1 rounded-xl w-fit">
             {(
               [
                 { id: 'appointments', label: `Appointments (${scopedAppointments.length})` },
                 { id: 'leads', label: `Transferred Leads (${scopedLeads.length})` },
+                {
+                  id: 'messages',
+                  label:
+                    unreadDoctorMessages > 0
+                      ? `Doctor Updates (${unreadDoctorMessages} new)`
+                      : `Doctor Updates (${scopedMessages.length})`,
+                },
                 { id: 'schedules', label: `Weekly Schedules (${doctors.length})` },
               ] as const
             ).map((tab) => (
@@ -1193,8 +1688,10 @@ export function DoctorDashboardView({
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
-                  activeTab === tab.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap transition-colors cursor-pointer ${
+                  activeTab === tab.id
+                    ? 'bg-white text-[#103B3E] shadow-xs border border-[#E4E9E5]'
+                    : 'text-[#596B70] hover:text-[#103B3E]'
                 }`}
               >
                 {tab.label}
@@ -1204,13 +1701,13 @@ export function DoctorDashboardView({
 
           {activeTab !== 'schedules' ? (
             <div className="relative w-full sm:w-72">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-4 h-4 text-[#596B70] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search patient, service, doctor…"
-                className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                className="w-full pl-9 pr-3 py-1.5 text-xs border border-[#DDE4DF] rounded-xl text-[#103B3E] placeholder:text-[#596B70]/60 focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
               />
             </div>
           ) : null}
@@ -1377,7 +1874,7 @@ export function DoctorDashboardView({
                             {doctor.specialty} · {doctor.slotDurationMinutes} min slots
                           </p>
                           {docCats.length > 0 ? (
-                            <p className="text-[11px] text-blue-700 mt-0.5 truncate">
+                            <p className="text-[11px] font-medium text-[#164E52] mt-0.5 truncate">
                               {docCats.join(' · ')}
                             </p>
                           ) : null}
@@ -1387,7 +1884,7 @@ export function DoctorDashboardView({
                         <button
                           type="button"
                           onClick={() => openEditDoctorModal(doctor)}
-                          className="text-xs font-medium text-blue-700 hover:underline cursor-pointer"
+                          className="text-xs font-medium text-[#164E52] hover:text-[#103B3E] hover:underline shrink-0 cursor-pointer"
                         >
                           Edit Hours
                         </button>
@@ -1407,6 +1904,252 @@ export function DoctorDashboardView({
                 );
               })
             )}
+          </div>
+        ) : null}
+
+        {/* Tab: Doctor Updates (Two-Way Staff <-> Doctor Exchange) */}
+        {activeTab === 'messages' ? (
+          <div className="p-5 grid grid-cols-1 xl:grid-cols-12 gap-5">
+            <form
+              onSubmit={(e) => void handleSendStaffMessage(e)}
+              className="xl:col-span-5 bg-[#FAF9F5] border border-[#E4E9E5] rounded-2xl p-4 space-y-3.5 h-fit"
+            >
+              <div>
+                <h4 className="text-sm font-semibold text-[#103B3E]">
+                  Send Info to Doctor Portal
+                </h4>
+                <p className="text-xs text-[#596B70] mt-0.5">
+                  Send handoff instructions, patient updates, or lab notes directly to a doctor.
+                </p>
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-[#103B3E]">Recipient Doctor *</label>
+                <ClinicSelect
+                  value={targetMsgDoctorId}
+                  onChange={(val) => {
+                    setStaffMsgDoctorId(val);
+                    setStaffMsgPatientKey('');
+                  }}
+                  placeholder="Select doctor…"
+                  options={doctors.map((d) => ({
+                    value: d.doctorId,
+                    label: d.name,
+                    description: d.specialty,
+                  }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-[#103B3E]">Category</label>
+                <ClinicSelect
+                  value={staffMsgCategory}
+                  onChange={(val) => setStaffMsgCategory(val as DoctorMessageCategory)}
+                  options={MESSAGE_CATEGORIES.map((c) => ({ value: c, label: c }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-[#103B3E]">
+                  Linked Patient (optional)
+                </label>
+                <ClinicSelect
+                  value={staffMsgPatientKey}
+                  onChange={setStaffMsgPatientKey}
+                  searchable={staffMsgPatientOptions.length > 5}
+                  placeholder="No specific patient"
+                  options={[
+                    { value: '', label: 'No specific patient' },
+                    ...staffMsgPatientOptions.map((p) => ({
+                      value: p.value,
+                      label: p.label,
+                      description: p.description,
+                    })),
+                  ]}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-[#103B3E]">Subject *</label>
+                <input
+                  required
+                  maxLength={160}
+                  value={staffMsgSubject}
+                  onChange={(e) => setStaffMsgSubject(e.target.value)}
+                  placeholder="e.g., Patient confirmed for 2:00 PM"
+                  className="w-full px-3 py-2 text-xs text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-[#103B3E]">Message *</label>
+                <textarea
+                  required
+                  rows={4}
+                  maxLength={2500}
+                  value={staffMsgBody}
+                  onChange={(e) => setStaffMsgBody(e.target.value)}
+                  placeholder="Share details the doctor needs before or after the appointment…"
+                  className="w-full px-3 py-2 text-xs text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={sendingStaffMsg || doctors.length === 0}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] disabled:opacity-60 cursor-pointer"
+              >
+                {sendingStaffMsg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                Send to Doctor
+              </button>
+            </form>
+
+            <div className="xl:col-span-7 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-sm font-semibold text-[#103B3E]">
+                  Incoming &amp; Sent Doctor Updates
+                </h4>
+                <div className="flex items-center gap-1 p-1 bg-[#FAF9F5] border border-[#E4E9E5] rounded-xl">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'from-doctor', label: 'From Doctors' },
+                      { id: 'sent', label: 'Sent by Staff' },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setMsgFilter(f.id)}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded-lg cursor-pointer ${
+                        msgFilter === f.id
+                          ? 'bg-white text-[#103B3E] shadow-xs border border-[#E4E9E5]'
+                          : 'text-[#596B70] hover:text-[#103B3E]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {scopedMessages.length === 0 ? (
+                <div className="border border-[#E4E9E5] rounded-2xl p-10 text-center space-y-2">
+                  <MessageSquare className="w-7 h-7 text-[#164E52]/40 mx-auto" />
+                  <p className="text-sm font-medium text-[#103B3E]">
+                    {doctorMessages.length > 0
+                      ? 'No messages match the current doctor filter'
+                      : 'No doctor updates yet'}
+                  </p>
+                  <p className="text-xs text-[#596B70]">
+                    {doctorMessages.length > 0
+                      ? `There are ${doctorMessages.length} message(s) across all doctors.`
+                      : 'Data sent by doctors from their Doctor Portal and notes you send to them will show here.'}
+                  </p>
+                  {doctorMessages.length > 0 && selectedDoctorId !== 'all' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDoctorId('all');
+                        setMsgFilter('all');
+                        setSearch('');
+                      }}
+                      className="mt-1 px-3 py-1.5 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] cursor-pointer"
+                    >
+                      Show all doctors
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="divide-y divide-[#E4E9E5] border border-[#E4E9E5] rounded-2xl overflow-hidden bg-white">
+                  {scopedMessages.map((msg) => {
+                    const fromDoctor = msg.senderRole === 'doctor';
+                    const busy = updatingMsgId === msg.messageId;
+                    return (
+                      <div
+                        key={msg.messageId}
+                        className={`p-4 space-y-2 ${
+                          fromDoctor && msg.status === 'Sent' ? 'bg-[#DCEAE3]/20' : 'bg-white'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                                  fromDoctor
+                                    ? 'bg-[#164E52] text-white'
+                                    : 'bg-[#DCEAE3] text-[#103B3E]'
+                                }`}
+                              >
+                                {fromDoctor
+                                  ? `From Doctor · ${msg.doctorName}`
+                                  : `To ${msg.doctorName} · by ${msg.senderName}`}
+                              </span>
+                              <span className="text-[11px] text-[#596B70]">{msg.category}</span>
+                            </div>
+                            <p className="text-sm font-semibold text-[#103B3E]">{msg.subject}</p>
+                          </div>
+                          <div className="text-right shrink-0 space-y-0.5">
+                            <StatusLabel status={msg.status} />
+                            <p className="text-[11px] text-[#596B70]">
+                              {formatDateTime(msg.createdAt)}
+                            </p>
+                          </div>
+                        </div>
+                        {msg.patientName ? (
+                          <p className="text-xs font-medium text-[#164E52]">
+                            Patient: {msg.patientName}
+                          </p>
+                        ) : null}
+                        <p className="text-xs text-[#3D4F54] leading-relaxed whitespace-pre-wrap">
+                          {msg.body}
+                        </p>
+                        {fromDoctor ? (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            {msg.status === 'Sent' ? (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleStaffMsgStatus(msg.messageId, 'Read')}
+                                className="px-2.5 py-1 text-[11px] font-medium border border-[#DDE4DF] text-[#103B3E] bg-white rounded-lg hover:bg-[#FAF9F5] disabled:opacity-60 cursor-pointer"
+                              >
+                                Mark Read
+                              </button>
+                            ) : null}
+                            {msg.status !== 'Completed' ? (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleStaffMsgStatus(msg.messageId, 'Completed')}
+                                className="px-2.5 py-1 text-[11px] font-medium bg-[#DCEAE3]/70 text-[#103B3E] rounded-lg hover:bg-[#DCEAE3] disabled:opacity-60 cursor-pointer"
+                              >
+                                Mark Completed
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setStaffMsgDoctorId(msg.doctorId);
+                                setStaffMsgCategory(msg.category);
+                                setStaffMsgSubject(
+                                  msg.subject.startsWith('Re: ') ? msg.subject : `Re: ${msg.subject}`,
+                                );
+                                setStaffMsgPatientKey(
+                                  msg.appointmentId
+                                    ? `appt:${msg.appointmentId}`
+                                    : msg.leadId
+                                      ? `lead:${msg.leadId}`
+                                      : '',
+                                );
+                                setStaffMsgBody('');
+                              }}
+                              className="px-2.5 py-1 text-[11px] font-medium text-[#164E52] hover:underline cursor-pointer"
+                            >
+                              Reply to Doctor
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         ) : null}
       </div>
@@ -1461,7 +2204,7 @@ export function DoctorDashboardView({
                 href={selectedAppt.calendarEventUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:underline"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#164E52] hover:text-[#103B3E] hover:underline"
               >
                 Open Google Calendar Event <ExternalLink className="w-3.5 h-3.5" />
               </a>
@@ -1472,7 +2215,7 @@ export function DoctorDashboardView({
                 type="button"
                 disabled={bookingCalendar}
                 onClick={() => void handleBookApptCalendar()}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#164E52] text-white text-sm font-medium rounded-xl hover:bg-[#103B3E] disabled:opacity-60 transition-colors cursor-pointer"
               >
                 {bookingCalendar ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -1485,41 +2228,37 @@ export function DoctorDashboardView({
 
             <div className="space-y-4 border-t border-slate-200 pt-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                   Assigned Doctor (Transfer Patient)
                 </label>
-                <select
+                <ClinicSelect
                   value={apptDoctorId}
-                  onChange={(e) => setApptDoctorId(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                >
-                  <option value="">Unassigned</option>
-                  {doctors.map((d) => {
-                    const cats = getDoctorCategories(d);
-                    return (
-                      <option key={d.doctorId} value={d.doctorId}>
-                        {d.name} — {cats.length > 0 ? cats.join(', ') : d.specialty}
-                      </option>
-                    );
-                  })}
-                </select>
+                  onChange={setApptDoctorId}
+                  searchable={doctors.length > 5}
+                  placeholder="Unassigned"
+                  options={[
+                    { value: '', label: 'Unassigned', description: 'Return patient to unassigned queue' },
+                    ...doctors.map((d) => {
+                      const cats = getDoctorCategories(d);
+                      return {
+                        value: d.doctorId,
+                        label: d.name,
+                        description: cats.length > 0 ? cats.join(' · ') : d.specialty,
+                      };
+                    }),
+                  ]}
+                />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                   Appointment Status
                 </label>
-                <select
+                <ClinicSelect
                   value={apptStatus}
-                  onChange={(e) => setApptStatus(e.target.value as AppointmentStatus)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                >
-                  {APPT_STATUSES.map((st) => (
-                    <option key={st} value={st}>
-                      {st}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(next) => setApptStatus(next as AppointmentStatus)}
+                  options={APPT_STATUSES.map((st) => ({ value: st, label: st }))}
+                />
               </div>
 
               <div>
@@ -1633,26 +2372,29 @@ export function DoctorDashboardView({
                 Assign / Transfer to Doctor
               </label>
               <div className="flex gap-2">
-                <select
+                <ClinicSelect
                   value={leadDoctorId}
-                  onChange={(e) => setLeadDoctorId(e.target.value)}
-                  className="flex-1 px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                >
-                  <option value="">Unassigned</option>
-                  {doctors.map((d) => {
-                    const cats = getDoctorCategories(d);
-                    return (
-                      <option key={d.doctorId} value={d.doctorId}>
-                        {d.name} — {cats.length > 0 ? cats.join(', ') : d.specialty}
-                      </option>
-                    );
-                  })}
-                </select>
+                  onChange={setLeadDoctorId}
+                  searchable={doctors.length > 5}
+                  placeholder="Unassigned"
+                  className="flex-1 min-w-0"
+                  options={[
+                    { value: '', label: 'Unassigned' },
+                    ...doctors.map((d) => {
+                      const cats = getDoctorCategories(d);
+                      return {
+                        value: d.doctorId,
+                        label: d.name,
+                        description: cats.length > 0 ? cats.join(' · ') : d.specialty,
+                      };
+                    }),
+                  ]}
+                />
                 <button
                   type="button"
                   disabled={savingLead}
                   onClick={() => void handleAssignLeadDoctor()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] disabled:opacity-60 transition-colors cursor-pointer shrink-0"
                 >
                   {savingLead ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
                   Transfer
@@ -1660,26 +2402,20 @@ export function DoctorDashboardView({
               </div>
             </div>
 
-            <div className="border-t border-slate-200 pt-4 space-y-2">
-              <label className="block text-xs font-medium text-slate-700">Lead Status</label>
-              <select
+            <div className="border-t border-[#E4E9E5] pt-4 space-y-2">
+              <label className="block text-xs font-medium text-[#103B3E]">Lead Status</label>
+              <ClinicSelect
                 value={selectedLead.status}
-                onChange={(e) => {
-                  const next = e.target.value as LeadStatus;
+                options={LEAD_STATUSES.map((st) => ({ value: st, label: st }))}
+                onChange={(val) => {
+                  const next = val as LeadStatus;
                   void updateLead(selectedLead.leadId, { status: next }).then(() => {
                     setSelectedLead({ ...selectedLead, status: next });
                     onToast('success', `Status updated to ${next}`);
                     void onRefresh();
                   });
                 }}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-              >
-                {LEAD_STATUSES.map((st) => (
-                  <option key={st} value={st}>
-                    {st}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
           </div>
         </div>
@@ -1687,39 +2423,63 @@ export function DoctorDashboardView({
 
       {/* Add / Edit Doctor Modal */}
       {doctorModalOpen ? (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6 space-y-5">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-              <h2 className="text-base font-semibold text-slate-900">
-                {editingDoctor ? `Edit ${editingDoctor.name}` : 'Add Doctor Profile'}
-              </h2>
+        <div
+          className="fixed inset-0 z-50 bg-[#103B3E]/35 backdrop-blur-[2px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="doctor-modal-title"
+        >
+          <form
+            onSubmit={(e) => void handleSaveDoctor(e)}
+            className="bg-white border border-[#E4E9E5] rounded-2xl shadow-2xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden"
+          >
+            {/* Sticky Modal Header */}
+            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E4E9E5] bg-white shrink-0">
+              <div>
+                <h2
+                  id="doctor-modal-title"
+                  className="text-lg font-semibold text-[#103B3E] tracking-tight"
+                >
+                  {editingDoctor ? `Edit ${editingDoctor.name}` : 'Add Doctor Profile'}
+                </h2>
+                <p className="text-xs text-[#596B70] mt-0.5">
+                  Manage profile details, dental categories, treatments, and weekly schedule.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setDoctorModalOpen(false)}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label="Close modal"
+                className="p-1.5 rounded-xl text-[#596B70] hover:text-[#103B3E] hover:bg-[#FAF9F5] transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleSaveDoctor(e)} className="space-y-4">
+            {/* Scrollable Body */}
+            <div className="overflow-y-auto px-6 py-5 space-y-6 flex-1">
               {/* Profile Picture Uploader */}
-              <div className="flex flex-col sm:flex-row sm:items-center gap-4 p-3.5 rounded-xl border border-slate-200 bg-slate-50/70">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-4 p-4 rounded-2xl border border-[#E4E9E5] bg-[#FAF9F5]">
                 <div className="relative shrink-0">
                   {docPhotoUrl ? (
                     <img
                       src={docPhotoUrl}
                       alt={docName || 'Doctor profile preview'}
-                      className="w-16 h-16 rounded-full object-cover border border-slate-200 bg-white"
+                      className="w-18 h-18 rounded-full object-cover border border-[#DDE4DF] ring-4 ring-white bg-white"
                     />
                   ) : (
-                    <div className="w-16 h-16 rounded-full bg-white border border-slate-200 text-slate-500 text-sm font-semibold flex items-center justify-center">
+                    <div className="w-18 h-18 rounded-full bg-[#DCEAE3]/70 border border-[#DDE4DF] ring-4 ring-white text-[#164E52] text-base font-semibold flex items-center justify-center">
                       {getDoctorInitials(docName)}
                     </div>
                   )}
                 </div>
-                <div className="flex-1 min-w-0 space-y-1.5">
-                  <p className="text-xs font-medium text-slate-800">Doctor Profile Picture</p>
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div>
+                    <p className="text-xs font-semibold text-[#103B3E]">Doctor Profile Picture</p>
+                    <p className="text-[11px] text-[#596B70] mt-0.5">
+                      JPG, PNG, or WebP · automatically cropped &amp; resized for the booking page.
+                    </p>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <input
                       ref={photoInputRef}
@@ -1732,12 +2492,12 @@ export function DoctorDashboardView({
                       type="button"
                       disabled={uploadingPhoto}
                       onClick={() => photoInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 text-slate-800 rounded-lg hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-white border border-[#DDE4DF] text-[#103B3E] rounded-xl hover:border-[#164E52] hover:bg-[#DCEAE3]/25 disabled:opacity-60 transition-colors cursor-pointer"
                     >
                       {uploadingPhoto ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       ) : (
-                        <Camera className="w-3.5 h-3.5" />
+                        <Camera className="w-3.5 h-3.5 text-[#164E52]" />
                       )}
                       {docPhotoUrl ? 'Change Photo' : 'Upload Photo'}
                     </button>
@@ -1745,21 +2505,19 @@ export function DoctorDashboardView({
                       <button
                         type="button"
                         onClick={() => setDocPhotoUrl('')}
-                        className="px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-lg cursor-pointer"
+                        className="px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-xl transition-colors cursor-pointer"
                       >
                         Remove
                       </button>
                     ) : null}
                   </div>
-                  <p className="text-[11px] text-slate-500">
-                    JPG, PNG, or WebP · automatically cropped &amp; resized for fast display on the booking page.
-                  </p>
                 </div>
               </div>
 
+              {/* Core Details Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                     Doctor Name *
                   </label>
                   <input
@@ -1768,11 +2526,11 @@ export function DoctorDashboardView({
                     value={docName}
                     onChange={(e) => setDocName(e.target.value)}
                     placeholder="Dr. Sarah Ahmed"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
+                    className="w-full px-3.5 py-2.5 text-sm text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-[#596B70]"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                     Credentials / Title
                   </label>
                   <input
@@ -1780,11 +2538,11 @@ export function DoctorDashboardView({
                     value={docTitle}
                     onChange={(e) => setDocTitle(e.target.value)}
                     placeholder="DDS, MS"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
+                    className="w-full px-3.5 py-2.5 text-sm text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-[#596B70]"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                     Specialty *
                   </label>
                   <input
@@ -1793,27 +2551,25 @@ export function DoctorDashboardView({
                     value={docSpecialty}
                     onChange={(e) => setDocSpecialty(e.target.value)}
                     placeholder="Cosmetic & Restorative Dentistry"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
+                    className="w-full px-3.5 py-2.5 text-sm text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-[#596B70]"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                     Slot Duration (minutes)
                   </label>
-                  <select
-                    value={docDuration}
-                    onChange={(e) => setDocDuration(Number(e.target.value))}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                  >
-                    {[30, 45, 60, 90].map((m) => (
-                      <option key={m} value={m}>
-                        {m} minutes
-                      </option>
-                    ))}
-                  </select>
+                  <ClinicSelect
+                    value={String(docDuration)}
+                    tabular
+                    onChange={(val) => setDocDuration(Number(val))}
+                    options={[30, 45, 60, 90].map((m) => ({
+                      value: String(m),
+                      label: `${m} minutes`,
+                    }))}
+                  />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                     Qualification
                   </label>
                   <input
@@ -1821,11 +2577,11 @@ export function DoctorDashboardView({
                     value={docQualification}
                     onChange={(e) => setDocQualification(e.target.value)}
                     placeholder="University / Degree"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
+                    className="w-full px-3.5 py-2.5 text-sm text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-[#596B70]"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                     Consultation Fee Note
                   </label>
                   <input
@@ -1833,73 +2589,410 @@ export function DoctorDashboardView({
                     value={docFeeNote}
                     onChange={(e) => setDocFeeNote(e.target.value)}
                     placeholder="Standard consultation"
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50"
+                    className="w-full px-3.5 py-2.5 text-sm text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-[#596B70]"
                   />
                 </div>
               </div>
 
               {userRole === 'admin' ? (
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Link to Staff Account (optional — enables &quot;My Schedule&quot;)
-                  </label>
-                  <select
-                    value={docLinkedUid}
-                    onChange={(e) => setDocLinkedUid(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
-                  >
-                    <option value="">Not linked</option>
-                    {teamMembers.map((m) => (
-                      <option key={m.uid} value={m.uid}>
-                        {m.name} ({m.role})
-                      </option>
-                    ))}
-                  </select>
+                <div className="rounded-2xl border border-[#DDE4DF] bg-[#FAF9F5] p-4 space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="p-2 rounded-xl bg-[#DCEAE3]/70 text-[#164E52] shrink-0">
+                        <KeyRound className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-xs font-semibold text-[#103B3E]">
+                            Doctor Portal Login &amp; Access
+                          </p>
+                          <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-md bg-[#DCEAE3] text-[#103B3E]">
+                            Role: Doctor
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#596B70] mt-0.5 leading-relaxed">
+                          Set login credentials so this doctor can access their private{' '}
+                          <span className="font-medium text-[#103B3E]">/doctor</span> dashboard.
+                          They can only view patients assigned to them.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {docLinkedUid ? (
+                    (() => {
+                      const activeEmail =
+                        teamMembers.find((m) => m.uid === docLinkedUid)?.email ||
+                        docLoginEmail ||
+                        editingDoctor?.loginEmail ||
+                        '';
+                      const mailtoHref = buildDoctorPortalMailto(
+                        activeEmail,
+                        docName || editingDoctor?.name || 'Doctor',
+                      );
+                      return (
+                        <div className="bg-white border border-[#E4E9E5] rounded-xl p-3.5 space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[#103B3E] flex items-center gap-1.5">
+                                <ShieldCheck className="w-3.5 h-3.5 text-[#164E52]" />
+                                Login account linked
+                              </p>
+                              <p className="text-[11px] text-[#596B70] truncate mt-0.5">
+                                {activeEmail || 'Email account linked'}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {editingDoctor ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingLoginEmail((prev) => {
+                                      const next = !prev;
+                                      if (next) {
+                                        setNewDoctorEmail(activeEmail);
+                                        setNewDoctorPassword('');
+                                      }
+                                      return next;
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] bg-white rounded-lg hover:bg-[#FAF9F5] transition-colors cursor-pointer"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5 text-[#164E52]" />
+                                  {editingLoginEmail ? 'Cancel' : 'Update Email'}
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                disabled={sendingReset || !activeEmail}
+                                onClick={() => void handleSendDoctorResetEmail(activeEmail)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-[#DDE4DF] text-[#164E52] bg-[#FAF9F5] rounded-lg hover:bg-[#DCEAE3]/50 disabled:opacity-60 transition-colors cursor-pointer"
+                              >
+                                {sendingReset ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <KeyRound className="w-3.5 h-3.5" />
+                                )}
+                                Send Reset Link
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Portal Link Sharing Row */}
+                          <div className="flex flex-wrap items-center gap-2 pt-2.5 border-t border-[#E4E9E5]/80">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyDoctorPortalLink()}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#164E52] bg-[#DCEAE3]/45 border border-[#DDE4DF] rounded-lg hover:bg-[#DCEAE3]/80 transition-colors cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                              Copy /doctor Link
+                            </button>
+                            {mailtoHref ? (
+                              <a
+                                href={mailtoHref}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#103B3E] bg-white border border-[#DDE4DF] rounded-lg hover:bg-[#FAF9F5] transition-colors"
+                              >
+                                <Mail className="w-3 h-3 text-[#164E52]" />
+                                Email Portal Link
+                              </a>
+                            ) : null}
+                          </div>
+                          {FIREBASE_AUTH_DOMAIN ? (
+                            <p className="text-[11px] text-[#596B70] leading-relaxed">
+                              Firebase verification &amp; reset emails arrive from{' '}
+                              <span className="font-mono-data text-[#103B3E]">
+                                noreply@{FIREBASE_AUTH_DOMAIN}
+                              </span>
+                              . Ask the doctor to check Spam, Junk, or Promotions if it doesn&apos;t appear in their inbox.
+                            </p>
+                          ) : null}
+
+                          {/* Inline Update Email & Send Link Panel */}
+                          {editingLoginEmail && editingDoctor ? (
+                            <div className="pt-3 border-t border-[#E4E9E5] space-y-3">
+                              <div>
+                                <p className="text-xs font-semibold text-[#103B3E]">
+                                  Switch Login Email &amp; Send Link
+                                </p>
+                                <p className="text-[11px] text-[#596B70] mt-0.5 leading-relaxed">
+                                  Creates a new Doctor Portal login for the updated email, revokes
+                                  the previous account&apos;s access to this doctor&apos;s patients,
+                                  and emails a verification &amp; password setup link.
+                                </p>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                  <label className="block text-[11px] font-medium text-[#103B3E] mb-1">
+                                    New Login Email *
+                                  </label>
+                                  <input
+                                    type="email"
+                                    autoComplete="off"
+                                    value={newDoctorEmail}
+                                    onChange={(e) => setNewDoctorEmail(e.target.value)}
+                                    placeholder="new.doctor@clinic.com"
+                                    className="w-full px-3 py-2 text-xs text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
+                                  />
+                                </div>
+                                <div>
+                                  <div className="flex items-center justify-between mb-1">
+                                    <label className="text-[11px] font-medium text-[#103B3E]">
+                                      Temporary Password *
+                                    </label>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setNewDoctorPassword(generateTempPassword());
+                                        setShowNewDocPassword(true);
+                                      }}
+                                      className="inline-flex items-center gap-1 text-[10px] font-medium text-[#164E52] hover:underline cursor-pointer"
+                                    >
+                                      <RefreshCw className="w-2.5 h-2.5" />
+                                      Generate
+                                    </button>
+                                  </div>
+                                  <div className="relative">
+                                    <input
+                                      type={showNewDocPassword ? 'text' : 'password'}
+                                      autoComplete="new-password"
+                                      value={newDoctorPassword}
+                                      onChange={(e) => setNewDoctorPassword(e.target.value)}
+                                      placeholder="Minimum 6 characters"
+                                      className="w-full pl-3 pr-9 py-2 text-xs text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowNewDocPassword((v) => !v)}
+                                      aria-label={showNewDocPassword ? 'Hide password' : 'Show password'}
+                                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#596B70] hover:text-[#103B3E] cursor-pointer"
+                                    >
+                                      {showNewDocPassword ? (
+                                        <EyeOff className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <Eye className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                              <label className="inline-flex items-center gap-2 text-[11px] text-[#596B70] cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={sendResetOnEmailUpdate}
+                                  onChange={(e) => setSendResetOnEmailUpdate(e.target.checked)}
+                                  className="accent-[#164E52]"
+                                />
+                                Also send a password setup / reset link to the new email
+                              </label>
+                              <div className="flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  disabled={updatingDoctorEmail}
+                                  onClick={() => {
+                                    setEditingLoginEmail(false);
+                                    setNewDoctorPassword('');
+                                  }}
+                                  className="px-3 py-1.5 text-xs font-medium border border-[#DDE4DF] bg-white text-[#596B70] rounded-lg hover:bg-[#FAF9F5] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={updatingDoctorEmail}
+                                  onClick={() => void handleUpdateDoctorLoginEmail()}
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-[#164E52] text-white rounded-lg hover:bg-[#103B3E] disabled:opacity-60 transition-colors cursor-pointer"
+                                >
+                                  {updatingDoctorEmail ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Send className="w-3.5 h-3.5" />
+                                  )}
+                                  Update Email &amp; Send Link
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-3 bg-white border border-[#E4E9E5] rounded-xl px-3.5 py-2.5">
+                        <div>
+                          <p className="text-xs font-medium text-[#103B3E]">
+                            Create Doctor Login Account (Email &amp; Password)
+                          </p>
+                          <p className="text-[11px] text-[#596B70]">
+                            Creates an isolated account without signing you out.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={docCreateLogin}
+                          onClick={() => setDocCreateLogin((prev) => !prev)}
+                          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                            docCreateLogin ? 'bg-[#164E52]' : 'bg-[#CBD5D0]'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                              docCreateLogin ? 'translate-x-6' : 'translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      {docCreateLogin ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white border border-[#E4E9E5] rounded-xl p-3.5">
+                          <div>
+                            <label className="block text-xs font-medium text-[#103B3E] mb-1">
+                              Doctor Login Email *
+                            </label>
+                            <input
+                              type="email"
+                              autoComplete="off"
+                              value={docLoginEmail}
+                              onChange={(e) => setDocLoginEmail(e.target.value)}
+                              placeholder="doctor@clinic.com"
+                              className="w-full px-3 py-2 text-xs text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-[#103B3E] mb-1">
+                              Initial Password *
+                            </label>
+                            <div className="relative">
+                              <input
+                                type={showDocPassword ? 'text' : 'password'}
+                                autoComplete="new-password"
+                                value={docLoginPassword}
+                                onChange={(e) => setDocLoginPassword(e.target.value)}
+                                placeholder="Minimum 6 characters"
+                                className="w-full pl-3 pr-9 py-2 text-xs text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowDocPassword((v) => !v)}
+                                aria-label={showDocPassword ? 'Hide password' : 'Show password'}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#596B70] hover:text-[#103B3E] cursor-pointer"
+                              >
+                                {showDocPassword ? (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                          <p className="sm:col-span-2 text-[11px] text-[#596B70] leading-relaxed">
+                            The password is sent straight to Authentication and never stored in the
+                            database. A verification link will be emailed to the doctor for their
+                            first sign-in.
+                          </p>
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+
+                  {!docCreateLogin ? (
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#596B70] mb-1">
+                        Or link an existing account
+                      </label>
+                      <ClinicSelect
+                        value={docLinkedUid}
+                        onChange={(val) => {
+                          setDocLinkedUid(val);
+                          const matched = teamMembers.find((m) => m.uid === val);
+                          setDocLoginEmail(matched?.email || '');
+                        }}
+                        searchable={teamMembers.length > 5}
+                        placeholder="Not linked"
+                        options={[
+                          { value: '', label: 'Not linked', description: 'Admin-managed schedule only' },
+                          ...teamMembers.map((m) => ({
+                            value: m.uid,
+                            label: m.name,
+                            description: m.email,
+                            badge: m.role,
+                          })),
+                        ]}
+                      />
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Short Bio</label>
+                <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
+                  Short Bio
+                </label>
                 <textarea
-                  rows={2}
+                  rows={3}
                   value={docBio}
                   onChange={(e) => setDocBio(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  placeholder="Share experience, patient-care approach, and clinical focus…"
+                  className="w-full px-3.5 py-2.5 text-sm text-[#103B3E] leading-relaxed bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] resize-y"
                 />
               </div>
 
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={docActive}
-                  onChange={(e) => setDocActive(e.target.checked)}
-                />
-                Available for online patient booking
-              </label>
+              {/* Online Booking Toggle Switch */}
+              <div className="flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5]">
+                <div>
+                  <p className="text-xs font-semibold text-[#103B3E]">
+                    Available for online patient booking
+                  </p>
+                  <p className="text-[11px] text-[#596B70] mt-0.5">
+                    When enabled, patients can select this doctor on the public booking page.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={docActive}
+                  onClick={() => setDocActive((prev) => !prev)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                    docActive ? 'bg-[#164E52]' : 'bg-[#CBD5D0]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                      docActive ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
 
               {/* Doctor Categories */}
-              <div className="space-y-2 border-t border-slate-200 pt-3">
+              <div className="space-y-3 border-t border-[#E4E9E5] pt-5">
                 <div className="flex items-baseline justify-between gap-2">
-                  <p className="text-xs font-medium text-slate-700">
-                    Doctor Categories *
-                  </p>
-                  <span className="text-[11px] text-slate-500">
+                  <div>
+                    <p className="text-xs font-semibold text-[#103B3E]">
+                      Doctor Categories *
+                    </p>
+                    <p className="text-[11px] text-[#596B70] mt-0.5">
+                      Controls which booking categories display this dentist.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-medium text-[#164E52] tabular-nums shrink-0">
                     {docCategories.length} selected
                   </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {DOCTOR_CATEGORIES.map((cat) => {
                     const checked = docCategories.includes(cat);
                     const disabled = userRole !== 'admin';
                     return (
                       <label
                         key={cat}
-                        className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium transition-colors ${
+                        className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-xs font-medium transition-all ${
                           disabled ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer'
                         } ${
                           checked
-                            ? 'bg-blue-50 border-blue-400 text-blue-900'
-                            : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
+                            ? 'bg-[#DCEAE3]/45 border-[#164E52] text-[#103B3E]'
+                            : 'bg-white border-[#DDE4DF] text-[#596B70] hover:border-[#B6C7C0] hover:text-[#103B3E]'
                         }`}
                       >
                         <input
@@ -1916,9 +3009,18 @@ export function DoctorDashboardView({
                               setDocCategories((prev) => [...prev, cat]);
                             }
                           }}
-                          className="accent-blue-600"
+                          className="sr-only"
                         />
-                        {cat}
+                        <span>{cat}</span>
+                        <span
+                          className={`w-4.5 h-4.5 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                            checked
+                              ? 'bg-[#164E52] text-white'
+                              : 'border border-[#CBD5D0] bg-white'
+                          }`}
+                        >
+                          {checked ? <Check className="w-3 h-3" strokeWidth={2.5} /> : null}
+                        </span>
                       </label>
                     );
                   })}
@@ -1926,18 +3028,23 @@ export function DoctorDashboardView({
               </div>
 
               {/* Services offered grouped by category */}
-              <div className="space-y-3 border-t border-slate-200 pt-3">
-                <p className="text-xs font-medium text-slate-700">
-                  Services Offered (grouped by category)
-                </p>
-                <div className="space-y-3">
+              <div className="space-y-3 border-t border-[#E4E9E5] pt-5">
+                <div>
+                  <p className="text-xs font-semibold text-[#103B3E]">
+                    Services Offered
+                  </p>
+                  <p className="text-[11px] text-[#596B70] mt-0.5">
+                    Select specific treatments this dentist performs under each category.
+                  </p>
+                </div>
+                <div className="divide-y divide-[#E4E9E5]">
                   {groupedServiceOptions.map(({ category, items }) => {
                     const allSelected =
                       items.length > 0 && items.every((name) => docServices.includes(name));
                     return (
-                      <div key={category} className="space-y-1.5">
+                      <div key={category} className="py-3 first:pt-1 last:pb-0 space-y-2">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-semibold text-slate-600">
+                          <span className="text-[11px] font-semibold text-[#596B70] uppercase tracking-wider">
                             {category}
                           </span>
                           <button
@@ -1961,21 +3068,21 @@ export function DoctorDashboardView({
                                 );
                               }
                             }}
-                            className="text-[11px] font-medium text-blue-700 hover:underline cursor-pointer"
+                            className="text-[11px] font-medium text-[#164E52] hover:text-[#103B3E] hover:underline cursor-pointer"
                           >
                             {allSelected ? 'Clear' : 'Select all'}
                           </button>
                         </div>
-                        <div className="flex flex-wrap gap-1.5">
+                        <div className="flex flex-wrap gap-2">
                           {items.map((serviceName) => {
                             const checked = docServices.includes(serviceName);
                             return (
                               <label
                                 key={serviceName}
-                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs cursor-pointer ${
+                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
                                   checked
-                                    ? 'bg-blue-50 border-blue-300 text-blue-800'
-                                    : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                                    ? 'bg-[#164E52] border-[#164E52] text-white'
+                                    : 'bg-white border-[#DDE4DF] text-[#596B70] hover:border-[#164E52]/50 hover:text-[#103B3E]'
                                 }`}
                               >
                                 <input
@@ -1998,6 +3105,7 @@ export function DoctorDashboardView({
                                   }}
                                   className="sr-only"
                                 />
+                                {checked ? <Check className="w-3 h-3" strokeWidth={2.5} /> : null}
                                 {serviceName}
                               </label>
                             );
@@ -2010,29 +3118,36 @@ export function DoctorDashboardView({
               </div>
 
               {/* Weekly working hours */}
-              <div className="space-y-2 border-t border-slate-200 pt-3">
-                <p className="text-xs font-medium text-slate-700">Weekly Working Hours</p>
-                <div className="space-y-2">
+              <div className="space-y-3 border-t border-[#E4E9E5] pt-5">
+                <p className="text-xs font-semibold text-[#103B3E]">Weekly Working Hours</p>
+                <div className="divide-y divide-[#E4E9E5] rounded-2xl border border-[#E4E9E5] overflow-hidden bg-white">
                   {docHours.map((h, idx) => (
                     <div
                       key={h.day}
-                      className="grid grid-cols-12 items-center gap-2 text-xs"
+                      className={`grid grid-cols-12 items-center gap-2.5 px-3.5 py-2.5 text-xs ${
+                        h.closed ? 'bg-[#FAF9F5]/70' : 'bg-white'
+                      }`}
                     >
-                      <span className="col-span-3 font-medium text-slate-700">{h.day}</span>
-                      <label className="col-span-3 inline-flex items-center gap-1.5 text-slate-600 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={!h.closed}
-                          onChange={(e) =>
+                      <span className="col-span-3 font-medium text-[#103B3E]">{h.day}</span>
+                      <div className="col-span-3">
+                        <button
+                          type="button"
+                          onClick={() =>
                             setDocHours((prev) =>
                               prev.map((row, i) =>
-                                i === idx ? { ...row, closed: !e.target.checked } : row,
+                                i === idx ? { ...row, closed: !row.closed } : row,
                               ),
                             )
                           }
-                        />
-                        {h.closed ? 'Off' : 'Open'}
-                      </label>
+                          className={`inline-flex items-center justify-center px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                            h.closed
+                              ? 'bg-white border-[#DDE4DF] text-[#596B70]'
+                              : 'bg-[#DCEAE3]/60 border-[#164E52]/30 text-[#164E52]'
+                          }`}
+                        >
+                          {h.closed ? 'Off' : 'Open'}
+                        </button>
+                      </div>
                       <input
                         type="time"
                         disabled={h.closed}
@@ -2044,7 +3159,7 @@ export function DoctorDashboardView({
                             ),
                           )
                         }
-                        className="col-span-3 px-2 py-1 border border-slate-200 rounded disabled:bg-slate-50"
+                        className="col-span-3 px-2.5 py-1.5 border border-[#DDE4DF] rounded-lg text-[#103B3E] tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-slate-400"
                       />
                       <input
                         type="time"
@@ -2057,46 +3172,50 @@ export function DoctorDashboardView({
                             ),
                           )
                         }
-                        className="col-span-3 px-2 py-1 border border-slate-200 rounded disabled:bg-slate-50"
+                        className="col-span-3 px-2.5 py-1.5 border border-[#DDE4DF] rounded-lg text-[#103B3E] tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-slate-400"
                       />
                     </div>
                   ))}
                 </div>
               </div>
+            </div>
 
-              <div className="flex items-center justify-between pt-3 border-t border-slate-200">
-                {editingDoctor && userRole === 'admin' ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteDoctor(editingDoctor)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 border border-red-200 rounded-lg hover:bg-red-50 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Delete Doctor
-                  </button>
-                ) : (
-                  <div />
-                )}
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setDoctorModalOpen(false)}
-                    className="px-4 py-2 text-sm border border-slate-200 rounded-lg text-slate-700 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={savingDoctor}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
-                  >
-                    {savingDoctor ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-                    Save Doctor
-                  </button>
-                </div>
+            {/* Sticky Modal Footer */}
+            <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-[#E4E9E5] bg-[#FAF9F5] shrink-0">
+              {editingDoctor && userRole === 'admin' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteDoctor(editingDoctor)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-xl hover:bg-red-50 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Doctor
+                </button>
+              ) : (
+                <div />
+              )}
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDocLoginPassword('');
+                    setDoctorModalOpen(false);
+                  }}
+                  className="px-4 py-2 text-sm font-medium bg-white border border-[#DDE4DF] rounded-xl text-[#103B3E] hover:bg-white/70 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDoctor || updatingDoctorEmail}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  {savingDoctor ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+                  Save Doctor
+                </button>
               </div>
-            </form>
-          </div>
+            </div>
+          </form>
         </div>
       ) : null}
     </div>

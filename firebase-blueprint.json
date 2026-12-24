@@ -22,7 +22,13 @@
         },
         "role": {
           "type": "string",
-          "enum": ["admin", "manager", "staff"]
+          "enum": ["admin", "manager", "staff", "doctor"]
+        },
+        "doctorId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Linked clinic doctor profile ID when role is doctor."
         },
         "createdAt": {
           "type": "string",
@@ -716,6 +722,11 @@
           "type": "string",
           "maxLength": 128
         },
+        "loginEmail": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional login email associated with the doctor's portal account (never stores passwords)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -792,6 +803,95 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "DoctorMessage": {
+      "title": "DoctorMessage",
+      "description": "Two-way clinical update or handoff message exchanged between the Staff Portal and a specific Doctor Portal.",
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "doctorId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "doctorName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "senderRole": {
+          "type": "string",
+          "enum": ["staff", "doctor"]
+        },
+        "senderUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Patient Update", "Follow-up Request", "Reschedule Request", "Lab / Referral", "General Note"]
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2500
+        },
+        "patientName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "appointmentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "leadId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Sent", "Read", "Completed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "messageId",
+        "doctorId",
+        "doctorName",
+        "senderRole",
+        "senderUid",
+        "senderName",
+        "category",
+        "subject",
+        "body",
+        "patientName",
+        "appointmentId",
+        "leadId",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -848,6 +948,10 @@
     "/doctorSlots/{slotId}": {
       "schema": { "$ref": "#/entities/DoctorSlot" },
       "description": "Non-PII time slot occupancy records used to check doctor availability without exposing patient PII."
+    },
+    "/doctorMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/DoctorMessage" },
+      "description": "Two-way clinical handoff and status messages exchanged between the Staff Portal and an assigned Doctor Portal."
     }
   }
 }

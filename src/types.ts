@@ -23,7 +23,7 @@ export type FollowupStatus =
 
 export type AutomationStatus = 'Success' | 'Pending' | 'Failed';
 
-export type UserRole = 'admin' | 'manager' | 'staff';
+export type UserRole = 'admin' | 'manager' | 'staff' | 'doctor';
 
 export type WebhookMode = 'test' | 'production';
 
@@ -43,6 +43,7 @@ export interface UserProfile {
   name: string;
   email: string;
   role: UserRole;
+  doctorId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -119,6 +120,7 @@ export interface DoctorRecord {
   photoUrl?: string;
   workingHours: DoctorWorkingHour[];
   linkedUid: string;
+  loginEmail?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -132,6 +134,33 @@ export interface DoctorSlotRecord {
   startAt: string;
   endAt: string;
   status: DoctorSlotStatus;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type DoctorMessageCategory =
+  | 'Patient Update'
+  | 'Follow-up Request'
+  | 'Reschedule Request'
+  | 'Lab / Referral'
+  | 'General Note';
+
+export type DoctorMessageStatus = 'Sent' | 'Read' | 'Completed';
+
+export interface DoctorMessageRecord {
+  messageId: string;
+  doctorId: string;
+  doctorName: string;
+  senderRole: 'staff' | 'doctor';
+  senderUid: string;
+  senderName: string;
+  category: DoctorMessageCategory;
+  subject: string;
+  body: string;
+  patientName: string;
+  appointmentId: string;
+  leadId: string;
+  status: DoctorMessageStatus;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

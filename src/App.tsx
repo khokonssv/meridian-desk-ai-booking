@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   LayoutDashboard,
@@ -22,25 +22,37 @@ import { DEFAULT_BUSINESS_SETTINGS, DEFAULT_PUBLIC_SETTINGS } from './data/defau
 import { fetchIntegrationStatus } from './lib/api';
 import {
   ensureUserProfile,
+  getDoctorById,
+  getDoctorByLinkedUid,
+  getExistingUserProfile,
   listActiveDoctors,
   listAppointments,
   listAutomationLogs,
   listConversations,
+  listDoctorAppointments,
+  listDoctorLeads,
+  listDoctorMessages,
+  listDoctorMessagesForDoctor,
   listDoctors,
   listDoctorSlots,
+  listDoctorSlotsByDoctor,
   listFollowups,
   listLeads,
   listTeamMembers,
   loadBusinessSettings,
   loadPublicSettings,
+  subscribeDoctorMessages,
+  subscribeDoctorMessagesForDoctor,
 } from './lib/dataService';
 import {
   auth,
   clearCachedAccessToken,
+  doctorAuth,
   mapAuthError,
   reloadUserAndToken,
   resendVerificationEmail,
   sendPasswordReset,
+  setActivePortalScope,
   signInWithEmail,
   signUpWithEmail,
 } from './lib/firebase';
@@ -65,6 +77,7 @@ import { ClinicLayout } from './components/clinic/ClinicLayout';
 import { getClinicDisplayName, type PublicRoute } from './data/clinicContent';
 import { DashboardView } from './components/views/DashboardView';
 import { DoctorDashboardView } from './components/views/DoctorDashboardView';
+import { DoctorPortalView } from './components/views/DoctorPortalView';
 import { LeadsView } from './components/views/LeadsView';
 import { AppointmentsView } from './components/views/AppointmentsView';
 import { ConversationsView } from './components/views/ConversationsView';
@@ -77,6 +90,7 @@ import type {
   AutomationLogRecord,
   BusinessSettings,
   ConversationRecord,
+  DoctorMessageRecord,
   DoctorRecord,
   DoctorSlotRecord,
   FollowupRecord,
@@ -103,6 +117,9 @@ function resolveRoute(pathname: string): PublicRoute {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/book-appointment' || clean.startsWith('/book-appointment/')) {
     return '/book-appointment';
+  }
+  if (clean === '/doctor' || clean.startsWith('/doctor/')) {
+    return '/doctor';
   }
   if (clean === '/admin' || clean.startsWith('/admin/')) {
     return '/admin';
@@ -133,6 +150,7 @@ function AppShell() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  // Staff Portal (/admin) isolated Auth session
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [emailVerified, setEmailVerified] = useState(false);
@@ -140,6 +158,21 @@ function AppShell() {
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authNotice, setAuthNotice] = useState('');
+
+  // Doctor Portal (/doctor) isolated Auth session
+  const [doctorAuthReady, setDoctorAuthReady] = useState(false);
+  const [doctorUser, setDoctorUser] = useState<User | null>(null);
+  const [doctorEmailVerified, setDoctorEmailVerified] = useState(false);
+  const [doctorUserProfile, setDoctorUserProfile] = useState<UserProfile | null>(null);
+  const [doctorSigningIn, setDoctorSigningIn] = useState(false);
+  const [doctorAuthError, setDoctorAuthError] = useState('');
+  const [doctorAuthNotice, setDoctorAuthNotice] = useState('');
+  const [doctorDataLoading, setDoctorDataLoading] = useState(false);
+  const [doctorProfileError, setDoctorProfileError] = useState('');
+
+  // Synchronously keep Firestore scoped to the active portal
+  const isDoctorRoute = route === '/doctor';
+  setActivePortalScope(isDoctorRoute ? 'doctor' : 'staff');
 
   const [publicSettings, setPublicSettings] = useState<PublicSettings>(DEFAULT_PUBLIC_SETTINGS);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings>(DEFAULT_BUSINESS_SETTINGS);
@@ -149,14 +182,26 @@ function AppShell() {
   const [appointments, setAppointments] = useState<AppointmentRecord[]>([]);
   const [activeDoctors, setActiveDoctors] = useState<DoctorRecord[]>([]);
   const [doctors, setDoctors] = useState<DoctorRecord[]>([]);
+  const [myDoctorProfile, setMyDoctorProfile] = useState<DoctorRecord | null>(null);
   const [doctorSlots, setDoctorSlots] = useState<DoctorSlotRecord[]>([]);
+  const [doctorMessages, setDoctorMessages] = useState<DoctorMessageRecord[]>([]);
+  const [docPortalLeads, setDocPortalLeads] = useState<LeadRecord[]>([]);
+  const [docPortalAppts, setDocPortalAppts] = useState<AppointmentRecord[]>([]);
+  const [docPortalSlots, setDocPortalSlots] = useState<DoctorSlotRecord[]>([]);
+  const [docPortalMessages, setDocPortalMessages] = useState<DoctorMessageRecord[]>([]);
   const [selectedDoctorFocusId, setSelectedDoctorFocusId] = useState<string>('all');
+  const [doctorDashboardTab, setDoctorDashboardTab] = useState<
+    'appointments' | 'leads' | 'messages' | 'schedules'
+  >('appointments');
+  const [openDoctorMessagesSignal, setOpenDoctorMessagesSignal] = useState(0);
+  const seenDoctorMsgIdsRef = useRef<Set<string> | null>(null);
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
   const [followups, setFollowups] = useState<FollowupRecord[]>([]);
   const [logs, setLogs] = useState<AutomationLogRecord[]>([]);
   const [teamMembers, setTeamMembers] = useState<UserProfile[]>([]);
 
   const [dataLoading, setDataLoading] = useState(false);
+  const [profileError, setProfileError] = useState('');
   const [showAddLeadSignal, setShowAddLeadSignal] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -215,7 +260,7 @@ function AppShell() {
     }
   }, [route]);
 
-  // Auth listener
+  // Staff Portal Auth listener (default Firebase App)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
@@ -229,14 +274,48 @@ function AppShell() {
     return unsub;
   }, []);
 
+  // Doctor Portal Auth listener (isolated 'doctor-portal' Firebase App)
+  useEffect(() => {
+    const unsub = onAuthStateChanged(doctorAuth, (user) => {
+      setDoctorUser(user);
+      setDoctorEmailVerified(Boolean(user?.emailVerified));
+      setDoctorAuthReady(true);
+      if (!user) {
+        setDoctorUserProfile(null);
+        setMyDoctorProfile(null);
+        setDocPortalLeads([]);
+        setDocPortalAppts([]);
+        setDocPortalSlots([]);
+        setDocPortalMessages([]);
+      }
+    });
+    return unsub;
+  }, []);
+
   const refreshAllData = useCallback(async () => {
     if (!auth.currentUser) return;
+    setActivePortalScope('staff');
     setDataLoading(true);
+    setProfileError('');
     try {
       const profile = await ensureUserProfile(auth.currentUser);
       setUserProfile(profile);
 
-      const [pub, biz, status, leadRows, apptRows, convRows, flwRows, logRows, docRows, slotRows] =
+      // Keep doctor accounts blocked from clinic-wide queries on /admin
+      if (profile.role === 'doctor') {
+        setLeads([]);
+        setAppointments([]);
+        setConversations([]);
+        setFollowups([]);
+        setLogs([]);
+        setDoctors([]);
+        setDoctorSlots([]);
+        setDoctorMessages([]);
+        setTeamMembers([profile]);
+        return;
+      }
+
+      const [pub, biz, status, leadRows, apptRows, convRows, flwRows, logRows, docRows, slotRows, msgRows] =
         await Promise.all([
           loadPublicSettings(),
           loadBusinessSettings().catch(() => DEFAULT_BUSINESS_SETTINGS),
@@ -248,6 +327,7 @@ function AppShell() {
           listAutomationLogs().catch(() => []),
           listDoctors().catch(() => []),
           listDoctorSlots().catch(() => []),
+          listDoctorMessages().catch(() => []),
         ]);
 
       setPublicSettings(pub);
@@ -261,6 +341,7 @@ function AppShell() {
       setDoctors(docRows);
       setActiveDoctors(docRows.filter((d) => d.active));
       setDoctorSlots(slotRows);
+      setDoctorMessages(msgRows);
 
       if (profile.role === 'admin') {
         const members = await listTeamMembers().catch(() => [profile]);
@@ -269,15 +350,85 @@ function AppShell() {
         setTeamMembers([profile]);
       }
     } catch (err) {
-      pushToast(
-        'error',
-        'Unable to load workspace data',
-        err instanceof Error ? err.message : undefined,
-      );
+      const msg = err instanceof Error ? err.message : 'Unable to load workspace data.';
+      if (msg.includes('No clinic profile is assigned')) {
+        setProfileError(msg);
+      } else {
+        pushToast('error', 'Unable to load workspace data', msg);
+      }
     } finally {
       setDataLoading(false);
     }
   }, [pushToast]);
+
+  const refreshDoctorPortalData = useCallback(async () => {
+    if (!doctorAuth.currentUser) return;
+    setActivePortalScope('doctor');
+    setDoctorDataLoading(true);
+    setDoctorProfileError('');
+    try {
+      // Read-only lookup first so unverified non-doctors never auto-create staff profiles on /doctor
+      const existingProfile = await getExistingUserProfile(doctorAuth.currentUser.uid).catch(
+        () => null,
+      );
+      if (!existingProfile) {
+        setDoctorUserProfile(null);
+        setMyDoctorProfile(null);
+        setDocPortalLeads([]);
+        setDocPortalAppts([]);
+        setDocPortalSlots([]);
+        setDocPortalMessages([]);
+        return;
+      }
+
+      setDoctorUserProfile(existingProfile);
+
+      // Strict portal isolation: only load assigned doctor records for role === 'doctor'
+      if (existingProfile.role !== 'doctor') {
+        setMyDoctorProfile(null);
+        setDocPortalLeads([]);
+        setDocPortalAppts([]);
+        setDocPortalSlots([]);
+        setDocPortalMessages([]);
+        return;
+      }
+
+      const pub = await loadPublicSettings();
+      setPublicSettings(pub);
+
+      let ownDoc: DoctorRecord | null = null;
+      if (existingProfile.doctorId) {
+        ownDoc = await getDoctorById(existingProfile.doctorId).catch(() => null);
+      }
+      if (!ownDoc) {
+        ownDoc = await getDoctorByLinkedUid(doctorAuth.currentUser.uid).catch(() => null);
+      }
+      setMyDoctorProfile(ownDoc);
+
+      if (ownDoc) {
+        const [docLeads, docAppts, docSlots, docMsgs] = await Promise.all([
+          listDoctorLeads(ownDoc.doctorId).catch(() => []),
+          listDoctorAppointments(ownDoc.doctorId).catch(() => []),
+          listDoctorSlotsByDoctor(ownDoc.doctorId).catch(() => []),
+          listDoctorMessagesForDoctor(ownDoc.doctorId).catch(() => []),
+        ]);
+        setDocPortalLeads(docLeads);
+        setDocPortalAppts(docAppts);
+        setDocPortalSlots(docSlots);
+        setDocPortalMessages(docMsgs);
+      } else {
+        setDocPortalLeads([]);
+        setDocPortalAppts([]);
+        setDocPortalSlots([]);
+        setDocPortalMessages([]);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load Doctor Portal data.';
+      setDoctorProfileError(msg);
+    } finally {
+      setDoctorDataLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (authReady && firebaseUser && emailVerified && route === '/admin') {
@@ -285,12 +436,79 @@ function AppShell() {
     }
   }, [authReady, firebaseUser, emailVerified, route, refreshAllData]);
 
+  useEffect(() => {
+    if (doctorAuthReady && doctorUser && route === '/doctor') {
+      void refreshDoctorPortalData();
+    }
+  }, [doctorAuthReady, doctorUser, route, refreshDoctorPortalData]);
+
+  // Real-time Doctor -> Staff messages listener (Staff Portal)
+  const staffUserRole = userProfile?.role || '';
+  const staffUserUid = firebaseUser?.uid || '';
+  useEffect(() => {
+    if (
+      !authReady ||
+      !staffUserUid ||
+      !emailVerified ||
+      route !== '/admin' ||
+      !staffUserRole ||
+      staffUserRole === 'doctor'
+    ) {
+      seenDoctorMsgIdsRef.current = null;
+      return;
+    }
+    const unsub = subscribeDoctorMessages((rows) => {
+      if (seenDoctorMsgIdsRef.current === null) {
+        seenDoctorMsgIdsRef.current = new Set(rows.map((m) => m.messageId));
+      } else {
+        const seen = seenDoctorMsgIdsRef.current;
+        const freshFromDoctor = rows.filter(
+          (m) => m.senderRole === 'doctor' && m.status === 'Sent' && !seen.has(m.messageId),
+        );
+        for (const m of rows) {
+          seen.add(m.messageId);
+        }
+        if (freshFromDoctor.length > 0) {
+          const latest = freshFromDoctor[0];
+          pushToast(
+            'info',
+            `New update from ${latest.doctorName}`,
+            latest.subject,
+          );
+        }
+      }
+      setDoctorMessages(rows);
+    });
+    return unsub;
+  }, [authReady, staffUserUid, emailVerified, route, staffUserRole, pushToast]);
+
+  // Real-time Staff <-> Doctor messages listener (Doctor Portal)
+  const doctorUserUid = doctorUser?.uid || '';
+  const doctorUserRole = doctorUserProfile?.role || '';
+  const activePortalDoctorId = myDoctorProfile?.doctorId || '';
+  useEffect(() => {
+    if (
+      !doctorAuthReady ||
+      !doctorUserUid ||
+      route !== '/doctor' ||
+      doctorUserRole !== 'doctor' ||
+      !activePortalDoctorId
+    ) {
+      return;
+    }
+    const unsub = subscribeDoctorMessagesForDoctor(activePortalDoctorId, (rows) => {
+      setDocPortalMessages(rows);
+    });
+    return unsub;
+  }, [doctorAuthReady, doctorUserUid, route, doctorUserRole, activePortalDoctorId]);
+
+  // ---------- Staff Portal (/admin) Auth Handlers ----------
   async function handleEmailSignIn(email: string, password: string) {
     setSigningIn(true);
     setAuthError('');
     setAuthNotice('');
     try {
-      const user = await signInWithEmail(email, password);
+      const user = await signInWithEmail(email, password, 'staff');
       setFirebaseUser(user);
       setEmailVerified(user.emailVerified);
     } catch (err) {
@@ -308,7 +526,7 @@ function AppShell() {
       const user = await signUpWithEmail(name, email, password);
       setFirebaseUser(user);
       setEmailVerified(user.emailVerified);
-      setAuthNotice('Verification email sent. Please check your inbox and spam folder.');
+      setAuthNotice('Verification email sent. Please check your inbox and Spam/Junk folder.');
     } catch (err) {
       setAuthError(mapAuthError(err));
     } finally {
@@ -321,8 +539,8 @@ function AppShell() {
     setAuthError('');
     setAuthNotice('');
     try {
-      await sendPasswordReset(email);
-      setAuthNotice('Password reset link sent. Please check your email inbox.');
+      await sendPasswordReset(email, 'staff');
+      setAuthNotice('Password reset link requested. Please check your inbox and Spam/Junk folder.');
     } catch (err) {
       setAuthError(mapAuthError(err));
     } finally {
@@ -337,7 +555,9 @@ function AppShell() {
     setAuthNotice('');
     try {
       await resendVerificationEmail(firebaseUser);
-      setAuthNotice('Verification email sent again. Please check your inbox.');
+      setAuthNotice(
+        'Verification email requested. Check your inbox and Spam/Junk folder (wait 1–2 minutes before trying again).',
+      );
     } catch (err) {
       setAuthError(mapAuthError(err));
     } finally {
@@ -369,16 +589,102 @@ function AppShell() {
     clearCachedAccessToken();
     await signOut(auth);
     setEmailVerified(false);
+    setUserProfile(null);
+    setProfileError('');
     setAuthError('');
     setAuthNotice('');
     setLeads([]);
     setAppointments([]);
     setDoctors([]);
     setDoctorSlots([]);
+    setDoctorMessages([]);
     setConversations([]);
     setFollowups([]);
     setLogs([]);
     setTeamMembers([]);
+  }
+
+  // ---------- Doctor Portal (/doctor) Isolated Auth Handlers ----------
+  async function handleDoctorSignIn(email: string, password: string) {
+    setDoctorSigningIn(true);
+    setDoctorAuthError('');
+    setDoctorAuthNotice('');
+    try {
+      const user = await signInWithEmail(email, password, 'doctor');
+      setDoctorUser(user);
+      setDoctorEmailVerified(user.emailVerified);
+    } catch (err) {
+      setDoctorAuthError(mapAuthError(err));
+    } finally {
+      setDoctorSigningIn(false);
+    }
+  }
+
+  async function handleDoctorResetPassword(email: string) {
+    setDoctorSigningIn(true);
+    setDoctorAuthError('');
+    setDoctorAuthNotice('');
+    try {
+      await sendPasswordReset(email, 'doctor');
+      setDoctorAuthNotice(
+        'Password reset link requested. Please check your inbox and Spam/Junk folder.',
+      );
+    } catch (err) {
+      setDoctorAuthError(mapAuthError(err));
+    } finally {
+      setDoctorSigningIn(false);
+    }
+  }
+
+  async function handleDoctorResendVerification() {
+    if (!doctorUser) return;
+    setDoctorSigningIn(true);
+    setDoctorAuthError('');
+    setDoctorAuthNotice('');
+    try {
+      await resendVerificationEmail(doctorUser);
+      setDoctorAuthNotice(
+        'Verification email requested. Check your inbox and Spam/Junk folder (wait 1–2 minutes before trying again).',
+      );
+    } catch (err) {
+      setDoctorAuthError(mapAuthError(err));
+    } finally {
+      setDoctorSigningIn(false);
+    }
+  }
+
+  async function handleDoctorCheckVerified() {
+    if (!doctorUser) return;
+    setDoctorSigningIn(true);
+    setDoctorAuthError('');
+    setDoctorAuthNotice('');
+    try {
+      const verified = await reloadUserAndToken(doctorUser);
+      setDoctorEmailVerified(verified);
+      if (!verified) {
+        setDoctorAuthError(
+          'Your email is not verified yet. Please click the link sent to your inbox and try again.',
+        );
+      }
+    } catch (err) {
+      setDoctorAuthError(mapAuthError(err));
+    } finally {
+      setDoctorSigningIn(false);
+    }
+  }
+
+  async function handleDoctorSignOut() {
+    await signOut(doctorAuth);
+    setDoctorEmailVerified(false);
+    setDoctorUserProfile(null);
+    setMyDoctorProfile(null);
+    setDoctorProfileError('');
+    setDoctorAuthError('');
+    setDoctorAuthNotice('');
+    setDocPortalLeads([]);
+    setDocPortalAppts([]);
+    setDocPortalSlots([]);
+    setDocPortalMessages([]);
   }
 
   // Public Booking Page (no auth required)
@@ -398,7 +704,7 @@ function AppShell() {
   }
 
   // Public Dental Clinic Website Pages (no auth required)
-  if (route !== '/admin') {
+  if (route !== '/admin' && route !== '/doctor') {
     const clinicName = getClinicDisplayName(publicSettings.businessName);
     const serviceSlug = route.startsWith('/services/')
       ? route.slice('/services/'.length)
@@ -452,7 +758,240 @@ function AppShell() {
     );
   }
 
-  // Auth loading for /admin
+  // ---------- Isolated Doctor Portal (/doctor) ----------
+  if (route === '/doctor') {
+    if (!doctorAuthReady) {
+      return (
+        <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center text-sm text-[#596B70]">
+          Loading Doctor Portal…
+        </div>
+      );
+    }
+
+    if (!doctorUser) {
+      return (
+        <>
+          <AuthGate
+            signingIn={doctorSigningIn}
+            error={doctorAuthError}
+            notice={doctorAuthNotice}
+            unverifiedEmail={null}
+            allowSignUp={false}
+            portalLabel="Doctor Portal"
+            portalTitle="Sign in to Doctor Portal"
+            portalSubtitle="Use the doctor email and password created by the clinic administrator to view your assigned patients and exchange updates with staff."
+            switchPortalLabel="Staff Portal Login"
+            onSwitchPortal={() => navigateRoute('/admin')}
+            onSignIn={handleDoctorSignIn}
+            onResetPassword={handleDoctorResetPassword}
+            onResendVerification={handleDoctorResendVerification}
+            onCheckVerified={handleDoctorCheckVerified}
+            onSignOut={handleDoctorSignOut}
+            onClearMessages={() => {
+              setDoctorAuthError('');
+              setDoctorAuthNotice('');
+            }}
+            onOpenBookingPage={() => navigateRoute('/book-appointment')}
+            onOpenHome={() => navigateRoute('/')}
+          />
+          <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        </>
+      );
+    }
+
+    if (doctorDataLoading && !doctorUserProfile) {
+      return (
+        <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center text-sm text-[#596B70]">
+          Loading Doctor Portal…
+        </div>
+      );
+    }
+
+    // If a non-doctor account signed in on /doctor without verifying email, keep the verification gate
+    if (!doctorUserProfile && !doctorEmailVerified) {
+      return (
+        <>
+          <AuthGate
+            signingIn={doctorSigningIn}
+            error={doctorAuthError}
+            notice={doctorAuthNotice}
+            unverifiedEmail={doctorUser.email}
+            allowSignUp={false}
+            portalLabel="Doctor Portal"
+            portalTitle="Sign in to Doctor Portal"
+            portalSubtitle="Use the doctor email and password created by the clinic administrator to view your assigned patients and exchange updates with staff."
+            switchPortalLabel="Staff Portal Login"
+            onSwitchPortal={() => navigateRoute('/admin')}
+            onSignIn={handleDoctorSignIn}
+            onResetPassword={handleDoctorResetPassword}
+            onResendVerification={handleDoctorResendVerification}
+            onCheckVerified={handleDoctorCheckVerified}
+            onSignOut={handleDoctorSignOut}
+            onClearMessages={() => {
+              setDoctorAuthError('');
+              setDoctorAuthNotice('');
+            }}
+            onOpenBookingPage={() => navigateRoute('/book-appointment')}
+            onOpenHome={() => navigateRoute('/')}
+          />
+          <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        </>
+      );
+    }
+
+    if (doctorProfileError) {
+      return (
+        <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center px-5">
+          <div className="max-w-md w-full bg-white border border-[#E4E9E5] rounded-2xl p-8 text-center space-y-4">
+            <h1 className="font-editorial text-2xl text-[#103B3E]">Access Not Provisioned</h1>
+            <p className="text-sm text-[#596B70] leading-relaxed">{doctorProfileError}</p>
+            <div className="flex flex-col sm:flex-row gap-2.5 justify-center pt-2">
+              <button
+                type="button"
+                onClick={() => void handleDoctorSignOut()}
+                className="px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] cursor-pointer"
+              >
+                Sign Out
+              </button>
+              <button
+                type="button"
+                onClick={() => navigateRoute('/admin')}
+                className="px-4 py-2 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] rounded-xl hover:bg-[#FAF9F5] cursor-pointer"
+              >
+                Staff Portal Login
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (!doctorUserProfile) {
+      return (
+        <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center px-5">
+          <div className="max-w-md w-full bg-white border border-[#E4E9E5] rounded-2xl p-8 text-center space-y-4">
+            <div className="mx-auto w-12 h-12 rounded-2xl bg-[#DCEAE3]/70 text-[#164E52] flex items-center justify-center">
+              <Stethoscope className="w-6 h-6" />
+            </div>
+            <h1 className="font-editorial text-2xl text-[#103B3E]">Doctor Account Not Linked</h1>
+            <p className="text-sm text-[#596B70] leading-relaxed">
+              This account is not linked to a Doctor profile yet. Ask the clinic administrator to create or assign your doctor account inside the Staff Portal.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => void handleDoctorSignOut()}
+                className="px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] cursor-pointer"
+              >
+                Sign Out
+              </button>
+              <button
+                type="button"
+                onClick={() => navigateRoute('/admin')}
+                className="px-4 py-2 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] rounded-xl hover:bg-[#FAF9F5] cursor-pointer"
+              >
+                Staff Portal Login
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (doctorUserProfile.role !== 'doctor') {
+      return (
+        <>
+          <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center px-5">
+            <div className="max-w-md w-full bg-white border border-[#E4E9E5] rounded-2xl p-8 text-center space-y-4">
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-[#DCEAE3]/70 text-[#164E52] flex items-center justify-center">
+                <Users className="w-6 h-6" />
+              </div>
+              <h1 className="font-editorial text-2xl text-[#103B3E]">Staff Account Detected</h1>
+              <p className="text-sm text-[#596B70] leading-relaxed">
+                This login belongs to a staff/admin account. Please sign out of the Doctor Portal and sign in with a doctor account, or open the separate Staff Portal.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => navigateRoute('/admin')}
+                  className="px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] cursor-pointer"
+                >
+                  Open Staff Portal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDoctorSignOut()}
+                  className="px-4 py-2 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] rounded-xl hover:bg-[#FAF9F5] cursor-pointer"
+                >
+                  Sign Out of Doctor Login
+                </button>
+              </div>
+            </div>
+          </div>
+          <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        </>
+      );
+    }
+
+    if (!myDoctorProfile) {
+      return (
+        <>
+          <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center px-5">
+            <div className="max-w-md w-full bg-white border border-[#E4E9E5] rounded-2xl p-8 text-center space-y-4">
+              <div className="mx-auto w-12 h-12 rounded-2xl bg-[#DCEAE3]/70 text-[#164E52] flex items-center justify-center">
+                <Stethoscope className="w-6 h-6" />
+              </div>
+              <h1 className="font-editorial text-2xl text-[#103B3E]">Doctor Profile Not Linked</h1>
+              <p className="text-sm text-[#596B70] leading-relaxed">
+                Your doctor account does not have an assigned doctor profile yet. Please ask the clinic administrator to link your profile inside the Staff Portal.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => void handleDoctorSignOut()}
+                  className="px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] cursor-pointer"
+                >
+                  Sign Out
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateRoute('/admin')}
+                  className="px-4 py-2 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] rounded-xl hover:bg-[#FAF9F5] cursor-pointer"
+                >
+                  Staff Portal Login
+                </button>
+              </div>
+            </div>
+          </div>
+          <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        </>
+      );
+    }
+
+    return (
+      <>
+        <DoctorPortalView
+          doctor={myDoctorProfile}
+          userProfile={doctorUserProfile}
+          leads={docPortalLeads}
+          appointments={docPortalAppts}
+          doctorSlots={docPortalSlots}
+          messages={docPortalMessages}
+          publicSettings={publicSettings}
+          loading={doctorDataLoading}
+          canReturnToAdmin={false}
+          onReturnToAdmin={() => navigateRoute('/admin')}
+          onOpenBookingPage={() => navigateRoute('/book-appointment')}
+          onRefresh={refreshDoctorPortalData}
+          onSignOut={handleDoctorSignOut}
+          onToast={pushToast}
+        />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  // ---------- Isolated Staff / Admin Portal (/admin) ----------
   if (!authReady) {
     return (
       <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center text-sm text-[#596B70]">
@@ -461,7 +1000,7 @@ function AppShell() {
     );
   }
 
-  // Sign-in or email verification gate for /admin dashboard
+  // Staff Portal sign-in or email verification gate (keeps previous login/signup flow)
   if (!firebaseUser || !emailVerified) {
     return (
       <>
@@ -470,6 +1009,12 @@ function AppShell() {
           error={authError}
           notice={authNotice}
           unverifiedEmail={firebaseUser && !emailVerified ? firebaseUser.email : null}
+          allowSignUp
+          portalLabel="Staff Portal"
+          portalTitle="Sign in to the dashboard"
+          portalSubtitle="Enter your email and password to manage leads, appointments, AI conversations, and automations."
+          switchPortalLabel="Doctor Portal Login"
+          onSwitchPortal={() => navigateRoute('/doctor')}
           onSignIn={handleEmailSignIn}
           onSignUp={handleEmailSignUp}
           onResetPassword={handleResetPassword}
@@ -488,8 +1033,92 @@ function AppShell() {
     );
   }
 
+  // Wait for role profile resolution before showing admin workspace
+  if (profileError) {
+    return (
+      <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center px-5">
+        <div className="max-w-md w-full bg-white border border-[#E4E9E5] rounded-2xl p-8 text-center space-y-4">
+          <h1 className="font-editorial text-2xl text-[#103B3E]">Access Not Provisioned</h1>
+          <p className="text-sm text-[#596B70] leading-relaxed">{profileError}</p>
+          <div className="flex flex-col sm:flex-row gap-2.5 justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] cursor-pointer"
+            >
+              Sign Out
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateRoute('/')}
+              className="px-4 py-2 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] rounded-xl hover:bg-[#FAF9F5] cursor-pointer"
+            >
+              Return to website
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!userProfile) {
+    return (
+      <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center text-sm text-[#596B70]">
+        Loading your clinic workspace…
+      </div>
+    );
+  }
+
+  const userRole = userProfile.role;
+
+  // Strict portal separation: Doctor accounts signing in at /admin are guided to /doctor
+  if (userRole === 'doctor') {
+    return (
+      <>
+        <div className="min-h-screen bg-[#FAF9F5] flex items-center justify-center px-5">
+          <div className="max-w-md w-full bg-white border border-[#E4E9E5] rounded-2xl p-8 text-center space-y-4">
+            <div className="mx-auto w-12 h-12 rounded-2xl bg-[#DCEAE3]/70 text-[#164E52] flex items-center justify-center">
+              <Stethoscope className="w-6 h-6" />
+            </div>
+            <h1 className="font-editorial text-2xl text-[#103B3E]">Use the Doctor Portal</h1>
+            <p className="text-sm text-[#596B70] leading-relaxed">
+              This login belongs to a doctor account. The Staff Portal and Doctor Portal have separate logins—open the Doctor Portal to view your assigned patients and exchange updates with staff.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => navigateRoute('/doctor')}
+                className="px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-xl hover:bg-[#103B3E] cursor-pointer"
+              >
+                Open Doctor Portal Login
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="px-4 py-2 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] rounded-xl hover:bg-[#FAF9F5] cursor-pointer"
+              >
+                Sign Out of Staff Login
+              </button>
+            </div>
+          </div>
+        </div>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
   const currentNav = NAV_ITEMS.find((n) => n.id === section) || NAV_ITEMS[0];
-  const userRole = userProfile?.role || 'staff';
+  const unreadDoctorMessageCount = doctorMessages.filter(
+    (m) => m.senderRole === 'doctor' && m.status === 'Sent',
+  ).length;
+
+  function openDoctorMessagesInbox() {
+    setSelectedDoctorFocusId('all');
+    setDoctorDashboardTab('messages');
+    setSection('doctors');
+    setOpenDoctorMessagesSignal((n) => n + 1);
+    setMobileMenuOpen(false);
+  }
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-slate-900 text-slate-200">
@@ -544,7 +1173,14 @@ function AppShell() {
             >
               <Icon className="w-4 h-4 shrink-0" />
               {!sidebarCollapsed ? (
-                <span className="whitespace-nowrap truncate">{item.label}</span>
+                <span className="flex-1 flex items-center justify-between gap-2 min-w-0">
+                  <span className="whitespace-nowrap truncate">{item.label}</span>
+                  {item.id === 'doctors' && unreadDoctorMessageCount > 0 ? (
+                    <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-400 text-slate-950 rounded-md tabular-nums shrink-0">
+                      {unreadDoctorMessageCount}
+                    </span>
+                  ) : null}
+                </span>
               ) : null}
             </button>
           );
@@ -616,6 +1252,16 @@ function AppShell() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            {unreadDoctorMessageCount > 0 ? (
+              <button
+                type="button"
+                onClick={openDoctorMessagesInbox}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-amber-50 text-amber-900 border border-amber-300 rounded-lg hover:bg-amber-100 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <MessageSquare className="w-3.5 h-3.5 text-amber-700" />
+                Doctor Updates ({unreadDoctorMessageCount})
+              </button>
+            ) : null}
             <ExportFeaturesDocButton onToast={pushToast} />
             <button
               type="button"
@@ -664,13 +1310,18 @@ function AppShell() {
               key={selectedDoctorFocusId}
               doctors={doctors}
               doctorSlots={doctorSlots}
+              doctorMessages={doctorMessages}
               leads={leads}
               appointments={appointments}
               publicSettings={publicSettings}
               teamMembers={teamMembers}
               currentUserUid={firebaseUser.uid}
+              currentUserName={userProfile.name || firebaseUser.displayName || 'Clinic Staff'}
               userRole={userRole}
               initialDoctorId={selectedDoctorFocusId}
+              initialTab={doctorDashboardTab}
+              openMessagesSignal={openDoctorMessagesSignal}
+              onOpenDoctorPortal={() => navigateRoute('/doctor')}
               onRefresh={refreshAllData}
               onToast={pushToast}
             />
