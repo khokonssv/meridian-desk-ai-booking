@@ -363,8 +363,10 @@ export async function fetchAdminTimeProposals(
 ): Promise<TimeProposalsListResponse> {
   const response = await fetch('/api/admin/time-proposals', {
     method: 'GET',
+    cache: 'no-store',
     headers: {
       Accept: 'application/json',
+      'Cache-Control': 'no-cache',
       Authorization: `Bearer ${idToken}`,
     },
   });

@@ -427,6 +427,8 @@ export type TimeProposalErrorCode =
   | 'ALREADY_PROCESSED'
   | 'ALREADY_PROCESSING'
   | 'CALENDAR_UPDATE_FAILED'
+  | 'INVALID_CALENDAR_ID'
+  | 'DATE_CONFLICT'
   | 'EMAIL_FAILED'
   | 'N8N_UNAVAILABLE';
 
@@ -445,8 +447,16 @@ export interface TimeProposalRecord {
   receivedAt: string;
   notes: string;
   calendarId?: string;
+  calendarIdValid?: boolean;
+  calendarIdError?: string;
   calendarEventId: string;
+  calendarEventIdValid?: boolean;
   calendarEventUrl: string;
+  hasDateConflict?: boolean;
+  dateConflictNote?: string;
+  subjectProposedStart?: string;
+  bodyProposedStart?: string;
+  calendarProposedStart?: string;
   status: TimeProposalStatus;
   parseStatus: string;
   parseNote: string;

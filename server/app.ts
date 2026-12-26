@@ -335,6 +335,11 @@ app.post('/api/n8n/doctor-onboarding', async (req: Request, res: Response) => {
 
 // H. Appointment Time Proposals (Verified Admin Only)
 app.get('/api/admin/time-proposals', async (req: Request, res: Response) => {
+  res.set({
+    'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+    Pragma: 'no-cache',
+    Expires: '0',
+  });
   const authResult = await verifyVerifiedAdminRequest(
     req,
     'manage appointment time proposals',

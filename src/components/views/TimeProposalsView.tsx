@@ -137,6 +137,7 @@ export function TimeProposalsView({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [confirmDecision, setConfirmDecision] = useState<TimeProposalDecision | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string>('');
   const [decisionBanner, setDecisionBanner] = useState<{
     proposalId: string;
     tone: 'success' | 'warning' | 'error';
@@ -201,12 +202,23 @@ export function TimeProposalsView({
       );
     } finally {
       setLoading(false);
+      setLastRefreshedAt(new Date().toISOString());
     }
   }, [isAdmin, onPendingCountChange]);
 
   useEffect(() => {
     void loadProposals();
   }, [loadProposals]);
+
+  // Safe periodic refresh every 30 seconds while this view is open (paused during confirmation/submission).
+  useEffect(() => {
+    if (!isAdmin || !configured) return;
+    const timer = window.setInterval(() => {
+      if (submittingRef.current || confirmDecision) return;
+      void loadProposals();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [isAdmin, configured, confirmDecision, loadProposals]);
 
   const counts = useMemo(() => {
     const out = { pending: 0, needs_review: 0, accepted: 0, rejected: 0 };
@@ -236,7 +248,13 @@ export function TimeProposalsView({
         if (weightDiff !== 0) return weightDiff;
         const tA = new Date(a.receivedAt || a.proposedStart || 0).getTime() || 0;
         const tB = new Date(b.receivedAt || b.proposedStart || 0).getTime() || 0;
-        return tB - tA;
+        if (tB !== tA) return tB - tA;
+        const numA = Number(a.id);
+        const numB = Number(b.id);
+        if (Number.isFinite(numA) && Number.isFinite(numB)) {
+          return numB - numA;
+        }
+        return b.id.localeCompare(a.id);
       });
   }, [proposals, search, statusFilter]);
 
@@ -250,7 +268,10 @@ export function TimeProposalsView({
       (selected.status === 'pending' || selected.status === 'needs_review') &&
       isValidIsoTimestamp(selected.proposedStart) &&
       isValidIsoTimestamp(selected.proposedEnd) &&
-      selected.parseStatus.toLowerCase() === 'ready',
+      selected.parseStatus.toLowerCase() === 'ready' &&
+      !selected.hasDateConflict &&
+      selected.calendarIdValid !== false &&
+      selected.calendarEventIdValid !== false,
   );
 
   const selectedCanReject = Boolean(
@@ -319,6 +340,24 @@ export function TimeProposalsView({
           detail: res.error || 'Only verified administrators can accept or reject proposals.',
         });
         onToast('error', 'Unauthorized', res.error);
+        return;
+      }
+
+      if (res.code === 'INVALID_CALENDAR_ID' || res.code === 'DATE_CONFLICT') {
+        const title =
+          res.code === 'DATE_CONFLICT'
+            ? 'Conflicting proposed dates — Accept blocked'
+            : 'Invalid or incomplete Calendar ID — Accept blocked';
+        setDecisionBanner({
+          proposalId: selected.id,
+          tone: 'error',
+          title,
+          detail:
+            res.error ||
+            'This proposal cannot be accepted automatically until the date discrepancy or Calendar ID is corrected.',
+        });
+        onToast('error', title, res.error);
+        await loadProposals();
         return;
       }
 
@@ -416,15 +455,22 @@ export function TimeProposalsView({
             Review patient-proposed Google Calendar reschedules. A proposal is not confirmed until accepted and updated in Google Calendar.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadProposals()}
-          disabled={loading || submitting}
-          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 self-start sm:self-auto cursor-pointer"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh Proposals
-        </button>
+        <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
+          {lastRefreshedAt ? (
+            <span className="text-[11px] text-slate-400">
+              Updated {formatReceivedAt(lastRefreshedAt)} · Auto-sync 30s
+            </span>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => void loadProposals()}
+            disabled={loading || submitting}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh Proposals
+          </button>
+        </div>
       </div>
 
       {/* Status Metric Cards */}
@@ -794,15 +840,36 @@ export function TimeProposalsView({
 
               {selected.status === 'needs_review' ||
               selected.parseStatus.toLowerCase() !== 'ready' ||
+              selected.hasDateConflict ||
+              selected.calendarIdValid === false ||
+              selected.calendarEventIdValid === false ||
               selected.googleApiError ? (
                 <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900 flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <div className="space-y-1 min-w-0">
+                  <div className="space-y-1.5 min-w-0">
                     <p className="font-semibold">Proposal details need review</p>
                     <p className="leading-relaxed">
                       {selected.parseNote ||
+                        selected.dateConflictNote ||
+                        selected.calendarIdError ||
                         'The proposed date, time, or calendar update could not be completed automatically. Review the details below before retrying.'}
                     </p>
+                    {selected.hasDateConflict &&
+                    (selected.subjectProposedStart ||
+                      selected.bodyProposedStart ||
+                      selected.calendarProposedStart) ? (
+                      <div className="mt-1 p-2.5 rounded-lg bg-white/80 border border-amber-200 text-[11px] font-mono space-y-0.5 break-all">
+                        {selected.subjectProposedStart ? (
+                          <div>Subject: {selected.subjectProposedStart}</div>
+                        ) : null}
+                        {selected.bodyProposedStart ? (
+                          <div>Body: {selected.bodyProposedStart}</div>
+                        ) : null}
+                        {selected.calendarProposedStart ? (
+                          <div>Calendar Event: {selected.calendarProposedStart}</div>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {selected.failedNode ? (
                       <p className="text-[11px] font-mono break-all">
                         Failed node: {selected.failedNode}
@@ -910,13 +977,25 @@ export function TimeProposalsView({
                   </div>
                   <div className="flex items-start justify-between gap-2">
                     <span className="text-slate-500 shrink-0">Calendar ID</span>
-                    <span className="font-mono text-slate-900 break-all text-right">
+                    <span
+                      className={`font-mono break-all text-right ${
+                        selected.calendarIdValid === false
+                          ? 'text-red-700 font-medium'
+                          : 'text-slate-900'
+                      }`}
+                    >
                       {selected.calendarId || '—'}
                     </span>
                   </div>
                   <div className="flex items-start justify-between gap-2">
                     <span className="text-slate-500 shrink-0">Google Calendar Event</span>
-                    <span className="font-mono text-slate-900 break-all text-right">
+                    <span
+                      className={`font-mono break-all text-right ${
+                        selected.calendarEventIdValid === false
+                          ? 'text-red-700 font-medium'
+                          : 'text-slate-900'
+                      }`}
+                    >
                       {selected.calendarEventId || '—'}
                     </span>
                   </div>

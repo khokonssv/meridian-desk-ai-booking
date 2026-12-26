@@ -19,8 +19,16 @@ export interface NormalizedTimeProposal {
   receivedAt: string;
   notes: string;
   calendarId: string;
+  calendarIdValid: boolean;
+  calendarIdError: string;
   calendarEventId: string;
+  calendarEventIdValid: boolean;
   calendarEventUrl: string;
+  hasDateConflict: boolean;
+  dateConflictNote: string;
+  subjectProposedStart: string;
+  bodyProposedStart: string;
+  calendarProposedStart: string;
   status: TimeProposalStatus;
   parseStatus: string;
   parseNote: string;
@@ -95,6 +103,48 @@ function cleanString(value: unknown): string {
   return trimmed;
 }
 
+/**
+ * Accepts both string and numeric IDs (n8n Data Tables return numeric row IDs like `2`).
+ */
+function cleanId(value: unknown): string {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return cleanString(value);
+}
+
+/**
+ * Validates that a Google Calendar ID is either "primary" or includes a full domain
+ * (rejects truncated IDs such as "...@g" or "...@group").
+ */
+export function isValidGoogleCalendarId(calendarId: string): boolean {
+  const clean = calendarId.trim();
+  if (!clean) return false;
+  if (clean.toLowerCase() === 'primary') return true;
+  if (/\s/.test(clean)) return false;
+  return /^[^@\s]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(clean);
+}
+
+/**
+ * Validates that a Google Calendar event ID is present and structurally complete.
+ */
+export function isValidGoogleCalendarEventId(eventId: string): boolean {
+  const clean = eventId.trim();
+  if (!clean) return false;
+  return /^[A-Za-z0-9_-]{5,1024}$/.test(clean);
+}
+
+function areDifferentDateSources(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const da = new Date(a);
+  const db = new Date(b);
+  if (!Number.isNaN(da.getTime()) && !Number.isNaN(db.getTime())) {
+    // Flag conflict when timestamps differ by more than 1 minute (e.g., Feb 4 vs Apr 7).
+    return Math.abs(da.getTime() - db.getTime()) > 60_000;
+  }
+  return a.trim().toLowerCase() !== b.trim().toLowerCase();
+}
+
 function sanitizeSafeUrl(value: unknown): string {
   const raw = cleanString(value);
   if (!raw) return '';
@@ -129,6 +179,37 @@ function normalizeStatus(rawStatus: unknown, parseStatus: string): TimeProposalS
   return 'pending';
 }
 
+function extractProposalRows(parsed: unknown): unknown[] {
+  if (Array.isArray(parsed)) return parsed;
+  if (!parsed || typeof parsed !== 'object') return [];
+  const obj = parsed as Record<string, unknown>;
+
+  for (const key of ['proposals', 'rows', 'items', 'data', 'results', 'body']) {
+    const candidate = obj[key];
+    if (Array.isArray(candidate)) return candidate;
+    if (candidate && typeof candidate === 'object') {
+      const nested = candidate as Record<string, unknown>;
+      for (const nestedKey of ['proposals', 'rows', 'items', 'data', 'results']) {
+        if (Array.isArray(nested[nestedKey])) {
+          return nested[nestedKey] as unknown[];
+        }
+      }
+    }
+  }
+
+  // Handle a single Data Table row object returned directly.
+  const hasDirectId =
+    obj.id !== undefined ||
+    obj.proposalId !== undefined ||
+    obj.proposal_id !== undefined ||
+    obj.rowId !== undefined ||
+    obj.row_id !== undefined;
+  if (hasDirectId) {
+    return [obj];
+  }
+  return [];
+}
+
 export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
   if (!raw || typeof raw !== 'object') return null;
   const wrapper = raw as Record<string, unknown>;
@@ -137,7 +218,7 @@ export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
     wrapper.json && typeof wrapper.json === 'object' && !Array.isArray(wrapper.json)
       ? (wrapper.json as Record<string, unknown>)
       : wrapper;
-  const id = cleanString(rec.id ?? rec.proposalId ?? rec.proposal_id ?? rec.rowId ?? rec.row_id);
+  const id = cleanId(rec.id ?? rec.proposalId ?? rec.proposal_id ?? rec.rowId ?? rec.row_id);
   if (!id) return null;
 
   const parseStatus = cleanString(rec.parseStatus ?? rec.parse_status) || 'ready';
@@ -147,16 +228,95 @@ export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
   const proposedEnd = cleanString(
     rec.proposedEnd ?? rec.proposedEndAt ?? rec.proposed_end ?? rec.proposed_end_at,
   );
+  const calendarId = cleanString(
+    rec.calendarId ?? rec.calendar_id ?? rec.googleCalendarId ?? rec.google_calendar_id,
+  );
+  const calendarEventId = cleanString(
+    rec.calendarEventId ?? rec.calendar_event_id ?? rec.eventId ?? rec.event_id,
+  );
+
+  // Preserve independent source timestamps for conflict inspection.
+  const subjectProposedStart = cleanString(
+    rec.subjectProposedStart ?? rec.subject_proposed_start ?? rec.emailSubjectStart ?? rec.subject_start,
+  );
+  const bodyProposedStart = cleanString(
+    rec.bodyProposedStart ?? rec.body_proposed_start ?? rec.emailBodyStart ?? rec.body_start,
+  );
+  const calendarProposedStart = cleanString(
+    rec.calendarProposedStart ?? rec.calendar_proposed_start ?? rec.eidProposedStart ?? rec.ics_proposed_start,
+  );
+
+  const explicitConflict = rec.hasDateConflict === true || rec.has_date_conflict === true || rec.dateConflict === true || rec.date_conflict === true;
+  const sourceConflict =
+    areDifferentDateSources(subjectProposedStart, bodyProposedStart) ||
+    areDifferentDateSources(subjectProposedStart, calendarProposedStart) ||
+    areDifferentDateSources(bodyProposedStart, calendarProposedStart);
+  const hasDateConflict = explicitConflict || sourceConflict;
+
+  const calendarIdValid = calendarId ? isValidGoogleCalendarId(calendarId) : false;
+  const calendarEventIdValid = calendarEventId
+    ? isValidGoogleCalendarEventId(calendarEventId)
+    : false;
+
+  const notesList: string[] = [];
+  const rawParseNote = cleanString(
+    rec.parseNote ??
+      rec.parse_note ??
+      rec.parseError ??
+      rec.parse_error ??
+      rec.reviewReason ??
+      rec.review_reason,
+  );
+  if (rawParseNote) notesList.push(rawParseNote);
+
+  let calendarIdError = '';
+  if (!calendarId) {
+    calendarIdError = 'Missing Google Calendar ID.';
+  } else if (!calendarIdValid) {
+    calendarIdError = `Incomplete Google Calendar ID ("${calendarId}"). Expected a full domain such as "@group.calendar.google.com".`;
+    if (!rawParseNote.toLowerCase().includes('calendar id')) {
+      notesList.push(calendarIdError);
+    }
+  }
+  if (calendarEventId && !calendarEventIdValid) {
+    const msg = `Incomplete or invalid Google Calendar Event ID ("${calendarEventId}").`;
+    if (!calendarIdError) calendarIdError = msg;
+    notesList.push(msg);
+  }
+
+  let dateConflictNote = cleanString(rec.dateConflictNote ?? rec.date_conflict_note);
+  if (hasDateConflict && !dateConflictNote) {
+    const parts = [
+      subjectProposedStart ? `Subject: ${subjectProposedStart}` : '',
+      bodyProposedStart ? `Body: ${bodyProposedStart}` : '',
+      calendarProposedStart ? `Calendar Event: ${calendarProposedStart}` : '',
+    ].filter(Boolean);
+    dateConflictNote =
+      parts.length > 0
+        ? `Conflicting proposed dates detected (${parts.join(' vs ')}). Manual review required.`
+        : 'Conflicting proposed dates detected across email sources. Manual review required.';
+  }
+  if (hasDateConflict && !notesList.some((n) => n.toLowerCase().includes('conflict'))) {
+    notesList.push(dateConflictNote);
+  }
+
   let status = normalizeStatus(rec.status, parseStatus);
 
-  // If a pending proposal is missing valid proposed start/end times, flag it for review.
-  if (status === 'pending' && (!proposedStart || !proposedEnd)) {
+  // Flag pending proposals for manual review if required timestamps, Calendar ID, Event ID, or date consistency fail.
+  if (
+    status === 'pending' &&
+    (!proposedStart ||
+      !proposedEnd ||
+      (calendarId && !calendarIdValid) ||
+      (calendarEventId && !calendarEventIdValid) ||
+      hasDateConflict)
+  ) {
     status = 'needs_review';
   }
 
   return {
     id,
-    leadId: cleanString(rec.leadId ?? rec.lead_id),
+    leadId: cleanId(rec.leadId ?? rec.lead_id),
     customerName:
       cleanString(
         rec.customerName ??
@@ -191,10 +351,11 @@ export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
         rec.created_at,
     ),
     notes: cleanString(rec.notes ?? rec.patientNotes ?? rec.patient_notes ?? rec.message),
-    calendarId: cleanString(rec.calendarId ?? rec.calendar_id ?? rec.googleCalendarId ?? rec.google_calendar_id),
-    calendarEventId: cleanString(
-      rec.calendarEventId ?? rec.calendar_event_id ?? rec.eventId ?? rec.event_id,
-    ),
+    calendarId,
+    calendarIdValid,
+    calendarIdError,
+    calendarEventId,
+    calendarEventIdValid,
     calendarEventUrl: sanitizeSafeUrl(
       rec.calendarEventUrl ??
         rec.calendar_event_url ??
@@ -202,16 +363,14 @@ export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
         rec.event_url ??
         rec.htmlLink,
     ),
+    hasDateConflict,
+    dateConflictNote,
+    subjectProposedStart,
+    bodyProposedStart,
+    calendarProposedStart,
     status,
     parseStatus,
-    parseNote: cleanString(
-      rec.parseNote ??
-        rec.parse_note ??
-        rec.parseError ??
-        rec.parse_error ??
-        rec.reviewReason ??
-        rec.review_reason,
-    ),
+    parseNote: notesList.join(' '),
     failedNode: cleanString(rec.failedNode ?? rec.failed_node),
     googleApiError: cleanString(
       rec.googleApiError ?? rec.google_api_error ?? rec.errorDetails ?? rec.error_details ?? rec.lastError ?? rec.last_error,
@@ -273,21 +432,27 @@ export async function listTimeProposals() {
   try {
     const response = await fetch(listUrl, {
       method: 'GET',
-      headers: buildProposalHeaders(false),
+      headers: {
+        ...buildProposalHeaders(false),
+        'Cache-Control': 'no-cache',
+      },
+      cache: 'no-store',
       signal: controller.signal,
     });
     clearTimeout(timer);
 
     const rawText = await response.text();
+    let rawJson: unknown = null;
     let parsed: Record<string, unknown> | null = null;
     try {
-      const json: unknown = rawText ? JSON.parse(rawText) : null;
-      if (json && typeof json === 'object' && !Array.isArray(json)) {
-        parsed = json as Record<string, unknown>;
-      } else if (Array.isArray(json)) {
-        parsed = { ok: true, proposals: json };
+      rawJson = rawText ? JSON.parse(rawText) : null;
+      if (rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
+        parsed = rawJson as Record<string, unknown>;
+      } else if (Array.isArray(rawJson)) {
+        parsed = { ok: true, proposals: rawJson };
       }
     } catch {
+      rawJson = null;
       parsed = null;
     }
 
@@ -321,15 +486,7 @@ export async function listTimeProposals() {
       };
     }
 
-    const rawList = Array.isArray(parsed?.proposals)
-      ? parsed.proposals
-      : Array.isArray(parsed?.rows)
-        ? parsed.rows
-        : Array.isArray(parsed?.items)
-          ? parsed.items
-          : Array.isArray(parsed?.data)
-            ? parsed.data
-            : [];
+    const rawList = extractProposalRows(rawJson);
     const proposals = rawList
       .map(normalizeProposal)
       .filter((item): item is NormalizedTimeProposal => item !== null);
@@ -421,6 +578,88 @@ export async function submitTimeProposalDecision(input: {
         error: 'A decision for this proposal is already being processed. Please wait.',
       },
     };
+  }
+
+  // Before accepting, double-check the latest proposal row if the list webhook is configured
+  // so incomplete Calendar IDs, invalid Event IDs, or conflicting dates cannot reach Google Calendar.
+  if (input.decision === 'accept' && isProposalListConfigured()) {
+    const freshList = await listTimeProposals();
+    if (freshList.body.ok) {
+      const target = freshList.body.proposals.find((p) => p.id === input.proposalId);
+      if (target) {
+        if (target.status === 'accepted' || target.status === 'rejected') {
+          return {
+            statusCode: 409,
+            body: {
+              ok: false,
+              configured: true,
+              code: 'ALREADY_PROCESSED' as const,
+              executionId,
+              proposalId: input.proposalId,
+              status: target.status,
+              calendarUpdated: target.status === 'accepted',
+              emailSent: false,
+              error: `This proposal has already been ${target.status}.`,
+            },
+          };
+        }
+        if (target.hasDateConflict) {
+          return {
+            statusCode: 422,
+            body: {
+              ok: false,
+              configured: true,
+              code: 'DATE_CONFLICT' as const,
+              executionId,
+              proposalId: input.proposalId,
+              status: 'needs_review' as TimeProposalStatus,
+              calendarUpdated: false,
+              emailSent: false,
+              originalAppointmentPreserved: true,
+              error:
+                target.dateConflictNote ||
+                'Cannot accept automatically because the proposed date sources conflict. Manual review required.',
+            },
+          };
+        }
+        if (target.calendarId && !target.calendarIdValid) {
+          return {
+            statusCode: 422,
+            body: {
+              ok: false,
+              configured: true,
+              code: 'INVALID_CALENDAR_ID' as const,
+              executionId,
+              proposalId: input.proposalId,
+              status: 'needs_review' as TimeProposalStatus,
+              calendarUpdated: false,
+              emailSent: false,
+              originalAppointmentPreserved: true,
+              error:
+                target.calendarIdError ||
+                'Cannot accept with an incomplete or invalid Google Calendar ID.',
+            },
+          };
+        }
+        if (target.calendarEventId && !target.calendarEventIdValid) {
+          return {
+            statusCode: 422,
+            body: {
+              ok: false,
+              configured: true,
+              code: 'INVALID_CALENDAR_ID' as const,
+              executionId,
+              proposalId: input.proposalId,
+              status: 'needs_review' as TimeProposalStatus,
+              calendarUpdated: false,
+              emailSent: false,
+              originalAppointmentPreserved: true,
+              error: `Cannot accept with an incomplete or invalid Google Calendar Event ID ("${target.calendarEventId}").`,
+            },
+          };
+        }
+      }
+    }
   }
 
   inFlightDecisions.add(input.proposalId);
