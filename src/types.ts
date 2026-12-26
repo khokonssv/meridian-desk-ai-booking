@@ -380,13 +380,14 @@ export interface N8nLeadIntakePayload {
   fullName: string;
   email: string;
   phone: string;
+  category: string;
   service: string;
+  doctorId: string;
+  doctorName: string;
   message: string;
   preferredDate: string;
   preferredTime: string;
   timezone: string;
-  doctorId?: string;
-  doctorName?: string;
   appointmentStatus: 'requested';
   bookingConfirmed: false;
 }

@@ -15,6 +15,7 @@ export interface SubmitLeadIntakeRequest {
   fullName: string;
   email: string;
   phone: string;
+  category?: string;
   service: string;
   message: string;
   preferredDate: string;
@@ -22,17 +23,48 @@ export interface SubmitLeadIntakeRequest {
   timezone: string;
   doctorId?: string;
   doctorName?: string;
+  appointmentStatus?: 'requested';
+  bookingConfirmed?: false;
   mode: WebhookMode;
   skipDuplicateCheck?: boolean;
+}
+
+function cleanOptionalText(value: string | undefined | null): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (trimmed.toLowerCase() === 'undefined' || trimmed.toLowerCase() === 'null') {
+    return '';
+  }
+  return trimmed;
 }
 
 export async function submitLeadToN8n(
   payload: SubmitLeadIntakeRequest,
 ): Promise<N8nLeadIntakeResponse> {
+  const normalizedBody = {
+    leadId: cleanOptionalText(payload.leadId),
+    source: cleanOptionalText(payload.source) || 'website',
+    fullName: cleanOptionalText(payload.fullName),
+    email: cleanOptionalText(payload.email),
+    phone: cleanOptionalText(payload.phone),
+    category: cleanOptionalText(payload.category),
+    service: cleanOptionalText(payload.service),
+    doctorId: cleanOptionalText(payload.doctorId),
+    doctorName: cleanOptionalText(payload.doctorName),
+    message: cleanOptionalText(payload.message),
+    preferredDate: cleanOptionalText(payload.preferredDate),
+    preferredTime: cleanOptionalText(payload.preferredTime),
+    timezone: cleanOptionalText(payload.timezone) || 'America/New_York',
+    appointmentStatus: 'requested' as const,
+    bookingConfirmed: false as const,
+    mode: payload.mode,
+    ...(payload.skipDuplicateCheck ? { skipDuplicateCheck: true } : {}),
+  };
+
   const response = await fetch('/api/n8n/lead-intake', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(normalizedBody),
   });
 
   const data = (await response.json()) as N8nLeadIntakeResponse & { error?: string };

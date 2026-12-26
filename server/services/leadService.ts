@@ -13,22 +13,80 @@ export function getLeadIntakeUrl(mode: 'production' | 'test'): string {
   return process.env.N8N_LEAD_INTAKE_TEST_URL?.trim() || DEFAULT_N8N_TEST_LEAD_URL;
 }
 
+function cleanOptionalString(val: unknown): string {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (trimmed.toLowerCase() === 'undefined' || trimmed.toLowerCase() === 'null') {
+    return '';
+  }
+  return trimmed;
+}
+
 export const leadIntakeSchema = z.object({
-  leadId: z.string().min(3).max(128).regex(/^[a-zA-Z0-9_-]+$/),
-  source: z.string().min(1).max(60).default('website'),
+  leadId: z.string().trim().min(3).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  source: z.preprocess(
+    (v) => cleanOptionalString(v) || 'website',
+    z.string().min(1).max(60),
+  ),
   fullName: z.string().trim().min(2).max(120),
   email: z.string().trim().email().max(200),
-  phone: z.string().trim().max(40).default(''),
+  phone: z.preprocess(cleanOptionalString, z.string().max(40)).optional().default(''),
+  category: z.preprocess(cleanOptionalString, z.string().max(120)).optional().default(''),
   service: z.string().trim().min(1).max(120),
-  message: z.string().trim().max(2500).default(''),
-  preferredDate: z.string().trim().max(20).default(''),
-  preferredTime: z.string().trim().max(30).default(''),
-  timezone: z.string().trim().max(80).default('America/New_York'),
-  doctorId: z.string().trim().max(128).optional().default(''),
-  doctorName: z.string().trim().max(120).optional().default(''),
+  message: z.preprocess(cleanOptionalString, z.string().max(2500)).optional().default(''),
+  preferredDate: z.preprocess(cleanOptionalString, z.string().max(20)).optional().default(''),
+  preferredTime: z.preprocess(cleanOptionalString, z.string().max(30)).optional().default(''),
+  timezone: z.preprocess(
+    (v) => cleanOptionalString(v) || 'America/New_York',
+    z.string().min(1).max(80),
+  ),
+  doctorId: z.preprocess(cleanOptionalString, z.string().max(128)).optional().default(''),
+  doctorName: z.preprocess(cleanOptionalString, z.string().max(120)).optional().default(''),
+  appointmentStatus: z.literal('requested').optional().default('requested'),
+  bookingConfirmed: z.literal(false).optional().default(false),
   mode: z.enum(['production', 'test']).default('production'),
   skipDuplicateCheck: z.boolean().optional().default(false),
 });
+
+export interface LeadIntakeWebhookPayload {
+  leadId: string;
+  source: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  category: string;
+  service: string;
+  doctorId: string;
+  doctorName: string;
+  message: string;
+  preferredDate: string;
+  preferredTime: string;
+  timezone: string;
+  appointmentStatus: 'requested';
+  bookingConfirmed: false;
+}
+
+export function buildLeadIntakePayload(
+  data: z.infer<typeof leadIntakeSchema>,
+): LeadIntakeWebhookPayload {
+  return {
+    leadId: cleanOptionalString(data.leadId),
+    source: cleanOptionalString(data.source) || 'website',
+    fullName: cleanOptionalString(data.fullName),
+    email: cleanOptionalString(data.email),
+    phone: cleanOptionalString(data.phone),
+    category: cleanOptionalString(data.category),
+    service: cleanOptionalString(data.service),
+    doctorId: cleanOptionalString(data.doctorId),
+    doctorName: cleanOptionalString(data.doctorName),
+    message: cleanOptionalString(data.message),
+    preferredDate: cleanOptionalString(data.preferredDate),
+    preferredTime: cleanOptionalString(data.preferredTime),
+    timezone: cleanOptionalString(data.timezone) || 'America/New_York',
+    appointmentStatus: 'requested',
+    bookingConfirmed: false,
+  };
+}
 
 const recentLeadSubmissions = new Map<string, number>();
 const DUPLICATE_WINDOW_MS = 60_000;
@@ -72,22 +130,7 @@ export async function submitLeadIntake(data: z.infer<typeof leadIntakeSchema>) {
     recentLeadSubmissions.set(dedupeKey, Date.now());
   }
 
-  const outgoingPayload = {
-    leadId: data.leadId,
-    source: data.source,
-    fullName: data.fullName,
-    email: data.email,
-    phone: data.phone,
-    service: data.service,
-    message: data.message,
-    preferredDate: data.preferredDate,
-    preferredTime: data.preferredTime,
-    timezone: data.timezone,
-    ...(data.doctorId ? { doctorId: data.doctorId } : {}),
-    ...(data.doctorName ? { doctorName: data.doctorName } : {}),
-    appointmentStatus: 'requested' as const,
-    bookingConfirmed: false as const,
-  };
+  const outgoingPayload = buildLeadIntakePayload(data);
 
   const result = await postJsonWebhook(targetUrl, outgoingPayload, {
     timeoutMs: 15_000,

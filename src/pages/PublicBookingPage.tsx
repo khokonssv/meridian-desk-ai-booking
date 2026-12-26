@@ -443,9 +443,15 @@ export function PublicBookingPage({
     const cleanName = fullName.trim();
     const cleanEmail = email.trim();
     const cleanPhone = phone.trim();
-    const cleanMessage = message.trim() || `Interested in ${selectedService}.`;
-    const assignedDoctorId = selectedDoctor?.doctorId || '';
-    const assignedDoctorName = selectedDoctor?.name || '';
+    const cleanCategory = (
+      selectedCategory && selectedCategory !== 'All'
+        ? selectedCategory
+        : activeServiceOption?.category || ''
+    ).trim();
+    const cleanService = selectedService.trim();
+    const cleanMessage = message.trim() || `Interested in ${cleanService}.`;
+    const assignedDoctorId = selectedDoctor?.doctorId?.trim() || '';
+    const assignedDoctorName = selectedDoctor?.name?.trim() || '';
 
     try {
       // 1. Submit Lead Intake to n8n
@@ -455,13 +461,16 @@ export function PublicBookingPage({
         fullName: cleanName,
         email: cleanEmail,
         phone: cleanPhone,
-        service: selectedService,
+        category: cleanCategory,
+        service: cleanService,
         message: cleanMessage,
         preferredDate,
         preferredTime,
         timezone,
         doctorId: assignedDoctorId,
         doctorName: assignedDoctorName,
+        appointmentStatus: 'requested',
+        bookingConfirmed: false,
         mode: n8nMode,
       });
 
@@ -788,12 +797,16 @@ export function PublicBookingPage({
                     <h2 className="text-xl font-semibold text-slate-900">
                       {isBookingConfirmed
                         ? 'Appointment confirmed and added to Google Calendar.'
-                        : 'Your appointment request has been received.'}
+                        : result.webhook.ok
+                          ? 'Your appointment request has been received.'
+                          : 'We could not confirm receipt of your request.'}
                     </h2>
                     <p className="text-sm text-slate-600 leading-relaxed">
                       {isBookingConfirmed
                         ? result.booking?.message
-                        : 'Our team will confirm the available time shortly. This submission is an appointment request until confirmed by Google Calendar.'}
+                        : result.webhook.ok
+                          ? 'Our team will confirm the available time shortly. This submission is an appointment request until confirmed by Google Calendar.'
+                          : 'Our intake workflow returned an error. Please review the response note below or contact our clinic directly before assuming your request was received.'}
                     </p>
                   </div>
                 </div>
