@@ -1424,6 +1424,7 @@ function AppShell() {
               logs={logs}
               integrationStatus={integrationStatus}
               n8nMode={businessSettings.n8nMode}
+              userRole={userRole}
               onRefresh={refreshAllData}
               onToast={pushToast}
             />

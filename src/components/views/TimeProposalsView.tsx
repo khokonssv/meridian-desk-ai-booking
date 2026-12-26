@@ -323,16 +323,23 @@ export function TimeProposalsView({
       }
 
       if (res.code === 'CALENDAR_UPDATE_FAILED') {
-        // Never mark Accepted if Calendar update failed.
+        // Never mark Accepted if Calendar update failed; show exact node & Google API error.
+        const detailParts = [
+          res.error ||
+            'Google Calendar could not be updated. The original appointment was preserved and this proposal is marked Needs Review.',
+          res.failedNode ? `Failed node: ${res.failedNode}.` : '',
+          res.googleApiError && !(res.error || '').includes(res.googleApiError)
+            ? `Google API error: ${res.googleApiError}`
+            : '',
+        ].filter(Boolean);
         setDecisionBanner({
           proposalId: selected.id,
           tone: 'error',
-          title: 'Calendar update failed',
-          detail:
-            res.error ||
-            'Google Calendar could not be updated, so this proposal remains pending and was not marked Accepted.',
+          title: 'Calendar update failed (marked Needs Review)',
+          detail: detailParts.join(' '),
         });
-        onToast('error', 'Calendar update failed', res.error);
+        onToast('error', 'Calendar update failed', detailParts.join(' '));
+        await loadProposals();
         return;
       }
 
@@ -786,15 +793,26 @@ export function TimeProposalsView({
               ) : null}
 
               {selected.status === 'needs_review' ||
-              selected.parseStatus.toLowerCase() !== 'ready' ? (
+              selected.parseStatus.toLowerCase() !== 'ready' ||
+              selected.googleApiError ? (
                 <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900 flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <div className="space-y-1">
+                  <div className="space-y-1 min-w-0">
                     <p className="font-semibold">Proposal details need review</p>
                     <p className="leading-relaxed">
                       {selected.parseNote ||
-                        'The proposed date or time could not be verified automatically. Review the calendar notification before accepting.'}
+                        'The proposed date, time, or calendar update could not be completed automatically. Review the details below before retrying.'}
                     </p>
+                    {selected.failedNode ? (
+                      <p className="text-[11px] font-mono break-all">
+                        Failed node: {selected.failedNode}
+                      </p>
+                    ) : null}
+                    {selected.googleApiError ? (
+                      <p className="text-[11px] font-mono break-all text-red-800">
+                        Error: {selected.googleApiError}
+                      </p>
+                    ) : null}
                   </div>
                 </div>
               ) : null}
@@ -890,9 +908,15 @@ export function TimeProposalsView({
                     <span className="text-slate-500">Lead Reference</span>
                     <span className="font-mono text-slate-900">{selected.leadId || '—'}</span>
                   </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Google Calendar Event</span>
-                    <span className="font-mono text-slate-900 truncate max-w-[240px]">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-slate-500 shrink-0">Calendar ID</span>
+                    <span className="font-mono text-slate-900 break-all text-right">
+                      {selected.calendarId || '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-slate-500 shrink-0">Google Calendar Event</span>
+                    <span className="font-mono text-slate-900 break-all text-right">
                       {selected.calendarEventId || '—'}
                     </span>
                   </div>

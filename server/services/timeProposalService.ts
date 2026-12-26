@@ -18,11 +18,14 @@ export interface NormalizedTimeProposal {
   timeZone: string;
   receivedAt: string;
   notes: string;
+  calendarId: string;
   calendarEventId: string;
   calendarEventUrl: string;
   status: TimeProposalStatus;
   parseStatus: string;
   parseNote: string;
+  failedNode: string;
+  googleApiError: string;
   decidedAt: string;
   decidedBy: string;
 }
@@ -65,11 +68,13 @@ export function isProposalDecisionConfigured(): boolean {
   return Boolean(getProposalDecisionWebhookUrl());
 }
 
-function buildProposalHeaders(): Record<string, string> {
+function buildProposalHeaders(includeJsonContentType = false): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'Content-Type': 'application/json',
   };
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
   const apiToken = process.env.N8N_PROPOSAL_API_TOKEN?.trim();
   if (apiToken) {
     headers.Authorization = `Bearer ${apiToken}`;
@@ -126,13 +131,22 @@ function normalizeStatus(rawStatus: unknown, parseStatus: string): TimeProposalS
 
 export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
   if (!raw || typeof raw !== 'object') return null;
-  const rec = raw as Record<string, unknown>;
-  const id = cleanString(rec.id ?? rec.proposalId);
+  const wrapper = raw as Record<string, unknown>;
+  // Unwrap standard n8n item wrapper ({ json: { ... } }) if returned directly by a Data Table node.
+  const rec =
+    wrapper.json && typeof wrapper.json === 'object' && !Array.isArray(wrapper.json)
+      ? (wrapper.json as Record<string, unknown>)
+      : wrapper;
+  const id = cleanString(rec.id ?? rec.proposalId ?? rec.proposal_id ?? rec.rowId ?? rec.row_id);
   if (!id) return null;
 
-  const parseStatus = cleanString(rec.parseStatus) || 'ready';
-  const proposedStart = cleanString(rec.proposedStart ?? rec.proposedStartAt);
-  const proposedEnd = cleanString(rec.proposedEnd ?? rec.proposedEndAt);
+  const parseStatus = cleanString(rec.parseStatus ?? rec.parse_status) || 'ready';
+  const proposedStart = cleanString(
+    rec.proposedStart ?? rec.proposedStartAt ?? rec.proposed_start ?? rec.proposed_start_at,
+  );
+  const proposedEnd = cleanString(
+    rec.proposedEnd ?? rec.proposedEndAt ?? rec.proposed_end ?? rec.proposed_end_at,
+  );
   let status = normalizeStatus(rec.status, parseStatus);
 
   // If a pending proposal is missing valid proposed start/end times, flag it for review.
@@ -142,25 +156,68 @@ export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
 
   return {
     id,
-    leadId: cleanString(rec.leadId),
-    customerName: cleanString(rec.customerName ?? rec.patientName ?? rec.fullName) || 'Unknown Patient',
-    customerEmail: cleanString(rec.customerEmail ?? rec.patientEmail ?? rec.email),
-    phone: cleanString(rec.phone ?? rec.customerPhone ?? rec.patientPhone),
+    leadId: cleanString(rec.leadId ?? rec.lead_id),
+    customerName:
+      cleanString(
+        rec.customerName ??
+          rec.customer_name ??
+          rec.patientName ??
+          rec.patient_name ??
+          rec.fullName ??
+          rec.full_name,
+      ) || 'Unknown Patient',
+    customerEmail: cleanString(
+      rec.customerEmail ?? rec.customer_email ?? rec.patientEmail ?? rec.patient_email ?? rec.email,
+    ),
+    phone: cleanString(
+      rec.phone ?? rec.customerPhone ?? rec.customer_phone ?? rec.patientPhone ?? rec.patient_phone,
+    ),
     service: cleanString(rec.service ?? rec.treatment),
-    originalStart: cleanString(rec.originalStart ?? rec.originalStartAt),
-    originalEnd: cleanString(rec.originalEnd ?? rec.originalEndAt),
+    originalStart: cleanString(
+      rec.originalStart ?? rec.originalStartAt ?? rec.original_start ?? rec.original_start_at,
+    ),
+    originalEnd: cleanString(
+      rec.originalEnd ?? rec.originalEndAt ?? rec.original_end ?? rec.original_end_at,
+    ),
     proposedStart,
     proposedEnd,
-    timeZone: cleanString(rec.timeZone ?? rec.timezone) || 'UTC',
-    receivedAt: cleanString(rec.receivedAt ?? rec.proposalReceivedAt ?? rec.createdAt),
-    notes: cleanString(rec.notes ?? rec.patientNotes ?? rec.message),
-    calendarEventId: cleanString(rec.calendarEventId ?? rec.eventId),
-    calendarEventUrl: sanitizeSafeUrl(rec.calendarEventUrl ?? rec.eventUrl ?? rec.htmlLink),
+    timeZone: cleanString(rec.timeZone ?? rec.timezone ?? rec.time_zone) || 'UTC',
+    receivedAt: cleanString(
+      rec.receivedAt ??
+        rec.received_at ??
+        rec.proposalReceivedAt ??
+        rec.proposal_received_at ??
+        rec.createdAt ??
+        rec.created_at,
+    ),
+    notes: cleanString(rec.notes ?? rec.patientNotes ?? rec.patient_notes ?? rec.message),
+    calendarId: cleanString(rec.calendarId ?? rec.calendar_id ?? rec.googleCalendarId ?? rec.google_calendar_id),
+    calendarEventId: cleanString(
+      rec.calendarEventId ?? rec.calendar_event_id ?? rec.eventId ?? rec.event_id,
+    ),
+    calendarEventUrl: sanitizeSafeUrl(
+      rec.calendarEventUrl ??
+        rec.calendar_event_url ??
+        rec.eventUrl ??
+        rec.event_url ??
+        rec.htmlLink,
+    ),
     status,
     parseStatus,
-    parseNote: cleanString(rec.parseNote ?? rec.parseError ?? rec.reviewReason),
-    decidedAt: cleanString(rec.decidedAt ?? rec.updatedAt),
-    decidedBy: cleanString(rec.decidedBy),
+    parseNote: cleanString(
+      rec.parseNote ??
+        rec.parse_note ??
+        rec.parseError ??
+        rec.parse_error ??
+        rec.reviewReason ??
+        rec.review_reason,
+    ),
+    failedNode: cleanString(rec.failedNode ?? rec.failed_node),
+    googleApiError: cleanString(
+      rec.googleApiError ?? rec.google_api_error ?? rec.errorDetails ?? rec.error_details ?? rec.lastError ?? rec.last_error,
+    ),
+    decidedAt: cleanString(rec.decidedAt ?? rec.decided_at ?? rec.updatedAt ?? rec.updated_at),
+    decidedBy: cleanString(rec.decidedBy ?? rec.decided_by),
   };
 }
 
@@ -216,7 +273,7 @@ export async function listTimeProposals() {
   try {
     const response = await fetch(listUrl, {
       method: 'GET',
-      headers: buildProposalHeaders(),
+      headers: buildProposalHeaders(false),
       signal: controller.signal,
     });
     clearTimeout(timer);
@@ -266,9 +323,13 @@ export async function listTimeProposals() {
 
     const rawList = Array.isArray(parsed?.proposals)
       ? parsed.proposals
-      : Array.isArray(parsed?.data)
-        ? parsed.data
-        : [];
+      : Array.isArray(parsed?.rows)
+        ? parsed.rows
+        : Array.isArray(parsed?.items)
+          ? parsed.items
+          : Array.isArray(parsed?.data)
+            ? parsed.data
+            : [];
     const proposals = rawList
       .map(normalizeProposal)
       .filter((item): item is NormalizedTimeProposal => item !== null);
@@ -369,7 +430,7 @@ export async function submitTimeProposalDecision(input: {
   try {
     const response = await fetch(decisionUrl, {
       method: 'POST',
-      headers: buildProposalHeaders(),
+      headers: buildProposalHeaders(true),
       body: JSON.stringify({
         proposalId: input.proposalId,
         decision: input.decision,
@@ -394,6 +455,10 @@ export async function submitTimeProposalDecision(input: {
     const calendarUpdated = Boolean(parsed?.calendarUpdated === true);
     const emailSent = Boolean(parsed?.emailSent === true);
     const reportedStatus = cleanString(parsed?.status).toLowerCase();
+    const failedNode = cleanString(parsed?.failedNode ?? parsed?.failed_node);
+    const googleApiError = cleanString(
+      parsed?.googleApiError ?? parsed?.google_api_error ?? parsed?.errorDetails ?? parsed?.error_details,
+    );
     const errorMsg = extractErrorMessage(parsed, rawText, response.status);
     const alreadyProcessed =
       response.status === 409 ||
@@ -413,7 +478,7 @@ export async function submitTimeProposalDecision(input: {
           status:
             reportedStatus === 'accepted' || reportedStatus === 'rejected'
               ? (reportedStatus as TimeProposalStatus)
-              : ('pending' as TimeProposalStatus),
+              : ('needs_review' as TimeProposalStatus),
           calendarUpdated,
           emailSent,
           error: errorMsg || 'This proposal has already been processed.',
@@ -442,8 +507,12 @@ export async function submitTimeProposalDecision(input: {
     if (input.decision === 'accept') {
       // Never mark accepted unless Calendar update actually succeeded.
       if (!calendarUpdated) {
+        const detailedError =
+          googleApiError && !errorMsg.includes(googleApiError)
+            ? `${errorMsg} (${googleApiError})`
+            : errorMsg;
         return {
-          statusCode: response.ok ? 502 : 502,
+          statusCode: 502,
           body: {
             ok: false,
             configured: true,
@@ -451,12 +520,15 @@ export async function submitTimeProposalDecision(input: {
             executionId,
             httpStatus: response.status,
             proposalId: input.proposalId,
-            status: 'pending' as TimeProposalStatus,
+            status: 'needs_review' as TimeProposalStatus,
             calendarUpdated: false,
             emailSent,
+            originalAppointmentPreserved: true,
+            ...(failedNode ? { failedNode } : {}),
+            ...(googleApiError ? { googleApiError } : {}),
             error:
-              errorMsg ||
-              'Google Calendar update failed. The proposal remains pending and was not marked Accepted.',
+              detailedError ||
+              'Google Calendar update failed. The original appointment was preserved and the proposal is marked needs_review.',
           },
         };
       }

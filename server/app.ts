@@ -44,6 +44,18 @@ import {
   proposalIdParamSchema,
   submitTimeProposalDecision,
 } from './services/timeProposalService.ts';
+import {
+  executionIdParamSchema,
+  getN8nErrorSecret,
+  getN8nExecutionDetails,
+  isN8nApiConfigured,
+  isN8nBaseUrlConfigured,
+  isN8nErrorSecretConfigured,
+  listN8nExecutions,
+  n8nErrorTriggerSchema,
+  n8nLogsQuerySchema,
+  recordCapturedError,
+} from './services/n8nExecutionsService.ts';
 import { verifyVerifiedAdminRequest } from './services/firebaseAuthVerify.ts';
 
 function timingSafeEquals(a: string, b: string): boolean {
@@ -97,6 +109,9 @@ app.get('/api/integrations/status', (_req: Request, res: Response) => {
     n8nProposalListConfigured: isProposalListConfigured(),
     n8nProposalDecisionConfigured: isProposalDecisionConfigured(),
     n8nProposalApiTokenConfigured: isProposalApiTokenConfigured(),
+    n8nApiConfigured: isN8nApiConfigured(),
+    n8nBaseUrlConfigured: isN8nBaseUrlConfigured(),
+    n8nErrorSecretConfigured: isN8nErrorSecretConfigured(),
     n8nAuthHeaderConfigured: Boolean(process.env.N8N_WEBHOOK_SECRET?.trim()),
     n8nCallbackSecretConfigured: Boolean(process.env.N8N_CALLBACK_SECRET?.trim()),
     followupWebhookConfigured: true,
@@ -431,6 +446,140 @@ app.post('/api/admin/time-proposals/:id/decision', async (req: Request, res: Res
       error: 'Unexpected server error while processing the proposal decision.',
     });
   }
+});
+
+// I. Centralized Automation Logs (Verified Admin Only)
+app.get('/api/admin/automation-logs', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedAdminRequest(req, 'view automation logs');
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({
+      ok: false,
+      configured: isN8nApiConfigured(),
+      code: 'UNAUTHORIZED',
+      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0 },
+      executions: [],
+      capturedErrors: [],
+      workflows: [],
+      pagination: { limit: 25, nextCursor: null, hasMore: false },
+      error: authResult.error,
+    });
+    return;
+  }
+
+  const parsed = n8nLogsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      configured: isN8nApiConfigured(),
+      code: 'INVALID_REQUEST',
+      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0 },
+      executions: [],
+      capturedErrors: [],
+      workflows: [],
+      pagination: { limit: 25, nextCursor: null, hasMore: false },
+      error: 'Invalid automation logs query parameters.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  try {
+    const out = await listN8nExecutions(parsed.data);
+    res.status(out.statusCode).json(out.body);
+  } catch (err) {
+    console.error(
+      'Unexpected error listing n8n executions:',
+      err instanceof Error ? err.message : 'Unknown error',
+    );
+    res.status(500).json({
+      ok: false,
+      configured: isN8nApiConfigured(),
+      code: 'N8N_UNAVAILABLE',
+      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0 },
+      executions: [],
+      capturedErrors: [],
+      workflows: [],
+      pagination: { limit: parsed.data.limit, nextCursor: null, hasMore: false },
+      error: 'Unexpected server error while loading automation logs.',
+    });
+  }
+});
+
+app.get('/api/admin/automation-logs/:executionId', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedAdminRequest(req, 'view automation log details');
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({
+      ok: false,
+      configured: isN8nApiConfigured(),
+      code: 'UNAUTHORIZED',
+      error: authResult.error,
+    });
+    return;
+  }
+
+  const idParsed = executionIdParamSchema.safeParse(req.params.executionId);
+  if (!idParsed.success) {
+    res.status(400).json({
+      ok: false,
+      configured: isN8nApiConfigured(),
+      code: 'INVALID_REQUEST',
+      error: 'Invalid execution ID.',
+    });
+    return;
+  }
+
+  try {
+    const out = await getN8nExecutionDetails(idParsed.data);
+    res.status(out.statusCode).json(out.body);
+  } catch (err) {
+    console.error(
+      'Unexpected error loading n8n execution details:',
+      err instanceof Error ? err.message : 'Unknown error',
+    );
+    res.status(500).json({
+      ok: false,
+      configured: isN8nApiConfigured(),
+      code: 'N8N_UNAVAILABLE',
+      error: 'Unexpected server error while loading execution details.',
+    });
+  }
+});
+
+// J. Centralized n8n Error Trigger Intake (Secret-Protected, Deduplicated, PII-Redacted)
+app.post('/api/n8n/error-logs', (req: Request, res: Response) => {
+  const secret = getN8nErrorSecret();
+  if (!secret) {
+    res.status(503).json({
+      ok: false,
+      error:
+        'Error log webhook secret is not configured. Set N8N_ERROR_WEBHOOK_SECRET or N8N_CALLBACK_SECRET on the server.',
+    });
+    return;
+  }
+
+  const provided = String(req.headers['x-webhook-secret'] || '').trim();
+  if (!provided || !timingSafeEquals(secret, provided)) {
+    res.status(401).json({ ok: false, error: 'Unauthorized error log webhook signature.' });
+    return;
+  }
+
+  const parsed = n8nErrorTriggerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      error: 'Invalid n8n error trigger payload.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const saved = recordCapturedError(parsed.data);
+  res.status(saved.duplicate ? 200 : 201).json({
+    ok: true,
+    duplicate: saved.duplicate,
+    executionId: saved.record.executionId,
+    workflowName: saved.record.workflowName,
+  });
 });
 
 // Inbound n8n execution event callback receiver

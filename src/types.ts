@@ -326,6 +326,9 @@ export interface IntegrationStatus {
   n8nProposalListConfigured?: boolean;
   n8nProposalDecisionConfigured?: boolean;
   n8nProposalApiTokenConfigured?: boolean;
+  n8nApiConfigured?: boolean;
+  n8nBaseUrlConfigured?: boolean;
+  n8nErrorSecretConfigured?: boolean;
 }
 
 export interface AvailabilityResponse {
@@ -441,11 +444,14 @@ export interface TimeProposalRecord {
   timeZone: string;
   receivedAt: string;
   notes: string;
+  calendarId?: string;
   calendarEventId: string;
   calendarEventUrl: string;
   status: TimeProposalStatus;
   parseStatus: string;
   parseNote: string;
+  failedNode?: string;
+  googleApiError?: string;
   decidedAt: string;
   decidedBy: string;
 }
@@ -471,8 +477,80 @@ export interface TimeProposalDecisionResponse {
   status?: TimeProposalStatus;
   calendarUpdated: boolean;
   emailSent: boolean;
+  originalAppointmentPreserved?: boolean;
+  failedNode?: string;
+  googleApiError?: string;
   message?: string;
   warning?: string;
+  error?: string;
+}
+
+export type N8nExecutionStatus =
+  | 'success'
+  | 'error'
+  | 'running'
+  | 'waiting'
+  | 'canceled'
+  | 'unknown';
+
+export interface N8nWorkflowOption {
+  id: string;
+  name: string;
+  active?: boolean;
+  source: 'n8n' | 'known';
+}
+
+export interface N8nExecutionRecord {
+  executionId: string;
+  executionUrl: string;
+  workflowId: string;
+  workflowName: string;
+  status: N8nExecutionStatus;
+  rawStatus: string;
+  startedAt: string;
+  stoppedAt: string;
+  durationMs: number | null;
+  failedNode: string;
+  errorSummary: string;
+  source: 'n8n_api' | 'error_trigger';
+}
+
+export interface N8nExecutionDetail extends N8nExecutionRecord {
+  errorMessage: string;
+  errorDescription: string;
+  errorStack: string;
+  mode: string;
+}
+
+export interface N8nExecutionSummary {
+  total: number;
+  successful: number;
+  failed: number;
+  running: number;
+  waiting: number;
+}
+
+export interface N8nAutomationLogsResponse {
+  ok: boolean;
+  configured: boolean;
+  code?: 'NOT_CONFIGURED' | 'UNAUTHORIZED' | 'N8N_UNAVAILABLE' | 'INVALID_CONFIG';
+  summary: N8nExecutionSummary;
+  executions: N8nExecutionRecord[];
+  capturedErrors: N8nExecutionRecord[];
+  workflows: N8nWorkflowOption[];
+  pagination: {
+    limit: number;
+    nextCursor: string | null;
+    hasMore: boolean;
+  };
+  error?: string;
+}
+
+export interface N8nExecutionDetailResponse {
+  ok: boolean;
+  configured: boolean;
+  code?: 'NOT_CONFIGURED' | 'UNAUTHORIZED' | 'NOT_FOUND' | 'N8N_UNAVAILABLE' | 'INVALID_REQUEST';
+  execution?: N8nExecutionDetail;
   error?: string;
 }
 

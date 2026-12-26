@@ -4,6 +4,8 @@ import type {
   FollowupQueueResponse,
   FollowupStopResponse,
   IntegrationStatus,
+  N8nAutomationLogsResponse,
+  N8nExecutionDetailResponse,
   N8nLeadIntakeResponse,
   PublicSettings,
   TimeProposalDecision,
@@ -447,5 +449,86 @@ export async function submitAdminTimeProposalDecision(
     error:
       data.error ||
       (!response.ok ? `Request failed with HTTP ${response.status}.` : undefined),
+  };
+}
+
+export async function fetchAdminAutomationLogs(
+  idToken: string,
+  params: {
+    limit?: number;
+    cursor?: string;
+    workflowId?: string;
+    workflowName?: string;
+    status?: 'all' | 'success' | 'error' | 'running' | 'waiting' | 'canceled';
+    startDate?: string;
+    endDate?: string;
+  } = {},
+): Promise<N8nAutomationLogsResponse> {
+  const qs = new URLSearchParams();
+  if (params.limit) qs.set('limit', String(params.limit));
+  if (params.cursor) qs.set('cursor', params.cursor);
+  if (params.workflowId) qs.set('workflowId', params.workflowId);
+  if (params.workflowName) qs.set('workflowName', params.workflowName);
+  if (params.status && params.status !== 'all') qs.set('status', params.status);
+  if (params.startDate) qs.set('startDate', params.startDate);
+  if (params.endDate) qs.set('endDate', params.endDate);
+
+  const query = qs.toString();
+  const response = await fetch(`/api/admin/automation-logs${query ? `?${query}` : ''}`, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+
+  const data = (await response.json().catch(() => ({}))) as Partial<N8nAutomationLogsResponse>;
+  const emptySummary = { total: 0, successful: 0, failed: 0, running: 0, waiting: 0 };
+  return {
+    ok: Boolean(response.ok && data.ok !== false),
+    configured: data.configured ?? response.status !== 503,
+    code:
+      data.code ||
+      (response.status === 401 || response.status === 403 ? 'UNAUTHORIZED' : undefined),
+    summary: data.summary || emptySummary,
+    executions: Array.isArray(data.executions) ? data.executions : [],
+    capturedErrors: Array.isArray(data.capturedErrors) ? data.capturedErrors : [],
+    workflows: Array.isArray(data.workflows) ? data.workflows : [],
+    pagination: data.pagination || {
+      limit: params.limit || 25,
+      nextCursor: null,
+      hasMore: false,
+    },
+    error:
+      data.error ||
+      (!response.ok ? `Failed to load automation logs (HTTP ${response.status}).` : undefined),
+  };
+}
+
+export async function fetchAdminExecutionDetail(
+  executionId: string,
+  idToken: string,
+): Promise<N8nExecutionDetailResponse> {
+  const response = await fetch(
+    `/api/admin/automation-logs/${encodeURIComponent(executionId)}`,
+    {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+    },
+  );
+  const data = (await response.json().catch(() => ({}))) as Partial<N8nExecutionDetailResponse>;
+  return {
+    ok: Boolean(response.ok && data.ok !== false),
+    configured: data.configured ?? true,
+    code:
+      data.code ||
+      (response.status === 401 || response.status === 403 ? 'UNAUTHORIZED' : undefined),
+    execution: data.execution,
+    error:
+      data.error ||
+      (!response.ok ? `Failed to load execution details (HTTP ${response.status}).` : undefined),
   };
 }
