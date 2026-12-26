@@ -171,11 +171,14 @@ function getProvisionerAuth(): Auth {
  * Provisions a doctor Email/Password account using an isolated in-memory
  * secondary Firebase App instance so the signed-in Mother Admin stays logged in.
  * Never persists the password anywhere in Firestore or browser storage.
+ * Skips Firebase's default verification email by default because admin-created
+ * doctor accounts are onboarded via the customized Meridian Desk n8n email.
  */
 export async function provisionDoctorAuthAccount(
   name: string,
   email: string,
   password: string,
+  options?: { sendVerification?: boolean },
 ): Promise<{
   uid: string;
   email: string;
@@ -199,12 +202,14 @@ export async function provisionDoctorAuthAccount(
     }
     let verificationSent = false;
     let verificationError: string | undefined;
-    try {
-      await sendEmailVerification(credential.user);
-      verificationSent = true;
-    } catch (verifyErr) {
-      verificationSent = false;
-      verificationError = mapAuthError(verifyErr);
+    if (options?.sendVerification === true) {
+      try {
+        await sendEmailVerification(credential.user);
+        verificationSent = true;
+      } catch (verifyErr) {
+        verificationSent = false;
+        verificationError = mapAuthError(verifyErr);
+      }
     }
     return {
       uid: credential.user.uid,

@@ -540,9 +540,21 @@ function AppShell() {
     setAuthNotice('');
     try {
       await sendPasswordReset(email, 'staff');
-      setAuthNotice('Password reset link requested. Please check your inbox and Spam/Junk folder.');
+      setAuthNotice(
+        'If an account exists for that email address, a password reset link has been sent. Please check your inbox and Spam/Junk folder.',
+      );
     } catch (err) {
-      setAuthError(mapAuthError(err));
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/user-not-found') {
+        setAuthNotice(
+          'If an account exists for that email address, a password reset link has been sent. Please check your inbox and Spam/Junk folder.',
+        );
+      } else {
+        setAuthError(mapAuthError(err));
+      }
     } finally {
       setSigningIn(false);
     }
@@ -627,10 +639,20 @@ function AppShell() {
     try {
       await sendPasswordReset(email, 'doctor');
       setDoctorAuthNotice(
-        'Password reset link requested. Please check your inbox and Spam/Junk folder.',
+        'If an account exists for that email address, a password reset link has been sent. Please check your inbox and Spam/Junk folder.',
       );
     } catch (err) {
-      setDoctorAuthError(mapAuthError(err));
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/user-not-found') {
+        setDoctorAuthNotice(
+          'If an account exists for that email address, a password reset link has been sent. Please check your inbox and Spam/Junk folder.',
+        );
+      } else {
+        setDoctorAuthError(mapAuthError(err));
+      }
     } finally {
       setDoctorSigningIn(false);
     }

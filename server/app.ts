@@ -30,6 +30,12 @@ import {
   isGeminiConfigured,
   runAiChat,
 } from './services/aiChatService.ts';
+import {
+  doctorOnboardingSchema,
+  getDoctorOnboardingUrl,
+  sendDoctorOnboardingWebhook,
+} from './services/doctorOnboardingService.ts';
+import { verifyVerifiedAdminRequest } from './services/firebaseAuthVerify.ts';
 
 function timingSafeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -77,6 +83,8 @@ app.get('/api/integrations/status', (_req: Request, res: Response) => {
     n8nAppointmentBookUrl: getAppointmentBookUrl(),
     n8nFollowupQueueUrl: getFollowupQueueUrl(),
     n8nFollowupStopUrl: getFollowupStopUrl(),
+    n8nDoctorOnboardingConfigured: true,
+    n8nDoctorOnboardingUrl: getDoctorOnboardingUrl('production'),
     n8nAuthHeaderConfigured: Boolean(process.env.N8N_WEBHOOK_SECRET?.trim()),
     n8nCallbackSecretConfigured: Boolean(process.env.N8N_CALLBACK_SECRET?.trim()),
     followupWebhookConfigured: true,
@@ -259,6 +267,43 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
 
   const out = await runAiChat(parsed.data);
   res.status(out.statusCode).json(out.body);
+});
+
+// G. Doctor Portal Onboarding Email Webhook (Verified Admin Only, Starter-Tier Compatible)
+app.post('/api/n8n/doctor-onboarding', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedAdminRequest(req);
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({
+      success: false,
+      emailSent: false,
+      error: authResult.error,
+    });
+    return;
+  }
+
+  const parsed = doctorOnboardingSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      success: false,
+      emailSent: false,
+      error: 'Validation failed for doctor onboarding payload.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  try {
+    const out = await sendDoctorOnboardingWebhook(parsed.data);
+    res.status(out.statusCode).json(out.body);
+  } catch (err) {
+    console.error('Unexpected doctor onboarding webhook error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({
+      success: false,
+      emailSent: false,
+      doctorId: parsed.data.doctorId,
+      error: 'Unexpected server error while sending doctor onboarding email.',
+    });
+  }
 });
 
 // Inbound n8n execution event callback receiver

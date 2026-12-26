@@ -246,6 +246,73 @@ export async function sendAiChatMessage(
   });
 }
 
+export interface DoctorOnboardingRequest {
+  event: 'doctor_created' | 'doctor_credentials_updated';
+  clinicName: string;
+  doctorId: string;
+  doctorName: string;
+  title: string;
+  specialty: string;
+  bio: string;
+  email: string;
+  username: string;
+  portalUrl: string;
+  mode?: 'production' | 'test';
+  sentAt?: string;
+}
+
+export interface DoctorOnboardingResponse {
+  success: boolean;
+  emailSent: boolean;
+  doctorId?: string;
+  httpStatus?: number;
+  executionId?: string;
+  endpointType?: 'production' | 'test';
+  message?: string;
+  error?: string;
+}
+
+export async function sendDoctorOnboardingToN8n(
+  payload: DoctorOnboardingRequest,
+  idToken: string,
+): Promise<DoctorOnboardingResponse> {
+  const response = await fetch('/api/n8n/doctor-onboarding', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      event: payload.event,
+      clinicName: payload.clinicName,
+      doctorId: payload.doctorId,
+      doctorName: payload.doctorName,
+      title: payload.title,
+      specialty: payload.specialty,
+      bio: payload.bio,
+      email: payload.email,
+      username: payload.username,
+      portalUrl: payload.portalUrl,
+      mode: payload.mode || 'production',
+      sentAt: payload.sentAt || new Date().toISOString(),
+    }),
+  });
+
+  const data = (await response.json().catch(() => ({}))) as DoctorOnboardingResponse;
+  return {
+    success: Boolean(response.ok && data.success && data.emailSent),
+    emailSent: Boolean(response.ok && data.emailSent),
+    doctorId: data.doctorId || payload.doctorId,
+    httpStatus: data.httpStatus ?? response.status,
+    executionId: data.executionId,
+    endpointType: data.endpointType || payload.mode || 'production',
+    message: data.message,
+    error:
+      data.error ||
+      (!response.ok ? `Request failed with HTTP ${response.status}` : undefined),
+  };
+}
+
 export async function fetchIntegrationStatus(): Promise<IntegrationStatus> {
   const response = await fetch('/api/integrations/status');
   if (!response.ok) {

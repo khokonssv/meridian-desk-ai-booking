@@ -91,7 +91,6 @@ const PORTAL_NAV: Array<{ id: DoctorSection; label: string; icon: typeof LayoutD
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'appointments', label: 'My Appointments', icon: CalendarCheck },
   { id: 'leads', label: 'My Leads', icon: Users },
-  { id: 'messages', label: 'Staff Updates', icon: MessageSquare },
   { id: 'schedule', label: 'My Schedule', icon: Calendar },
   { id: 'profile', label: 'My Profile', icon: UserCircle2 },
 ];
@@ -589,6 +588,7 @@ export function DoctorPortalView({
   const greetingPrefix =
     greetingHour < 12 ? 'Good morning' : greetingHour < 18 ? 'Good afternoon' : 'Good evening';
   const currentNav = PORTAL_NAV.find((n) => n.id === section) || PORTAL_NAV[0];
+  const headerTitle = section === 'messages' ? 'Staff Updates' : currentNav.label;
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-[#103B3E] text-white/90">
@@ -664,15 +664,6 @@ export function DoctorPortalView({
                   {kpis.pendingCount}
                 </span>
               ) : null}
-              {item.id === 'messages' && unreadStaffMessages > 0 ? (
-                <span
-                  className={`text-[11px] font-semibold px-1.5 py-0.5 rounded-md tabular-nums ${
-                    active ? 'bg-[#103B3E] text-white' : 'bg-[#C4A46B] text-[#103B3E]'
-                  }`}
-                >
-                  {unreadStaffMessages}
-                </span>
-              ) : null}
             </button>
           );
         })}
@@ -744,7 +735,7 @@ export function DoctorPortalView({
             </button>
             <div className="min-w-0">
               <h1 className="text-base sm:text-lg font-semibold text-[#103B3E] truncate">
-                {currentNav.label}
+                {headerTitle}
               </h1>
             </div>
           </div>
@@ -770,6 +761,35 @@ export function DoctorPortalView({
             >
               Booking Page
               <ExternalLink className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSection('messages');
+                setMobileMenuOpen(false);
+              }}
+              aria-label={
+                unreadStaffMessages > 0
+                  ? `Staff Updates (${unreadStaffMessages} unread)`
+                  : 'Staff Updates'
+              }
+              title={
+                unreadStaffMessages > 0
+                  ? `Staff Updates (${unreadStaffMessages} unread)`
+                  : 'Staff Updates'
+              }
+              className={`relative inline-flex items-center justify-center w-9 h-9 rounded-xl border transition-colors cursor-pointer shrink-0 ${
+                section === 'messages'
+                  ? 'bg-[#164E52] border-[#164E52] text-white'
+                  : 'bg-white border-[#DDE4DF] text-[#103B3E] hover:bg-[#FAF9F5]'
+              }`}
+            >
+              <MessageSquare className="w-4 h-4" />
+              {unreadStaffMessages > 0 ? (
+                <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#C4A46B] text-[#103B3E] text-[10px] font-bold flex items-center justify-center tabular-nums border-2 border-white">
+                  {unreadStaffMessages > 99 ? '99+' : unreadStaffMessages}
+                </span>
+              ) : null}
             </button>
           </div>
         </header>

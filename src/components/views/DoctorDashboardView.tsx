@@ -27,9 +27,14 @@ import {
   Send,
   ShieldCheck,
 } from 'lucide-react';
-import { DENTAL_SERVICE_CATALOG } from '../../data/clinicContent';
+import { DENTAL_SERVICE_CATALOG, getClinicDisplayName } from '../../data/clinicContent';
 import { PREFERRED_TIME_SLOTS } from '../../data/defaultConfig';
-import { bookAppointmentViaN8n, checkAppointmentAvailability, stopFollowupViaN8n } from '../../lib/api';
+import {
+  bookAppointmentViaN8n,
+  checkAppointmentAvailability,
+  sendDoctorOnboardingToN8n,
+  stopFollowupViaN8n,
+} from '../../lib/api';
 import {
   createDoctorMessage,
   createDoctorSlot,
@@ -47,6 +52,7 @@ import {
 } from '../../lib/dataService';
 import {
   FIREBASE_AUTH_DOMAIN,
+  auth,
   mapAuthError,
   provisionDoctorAuthAccount,
   sendPasswordReset,
@@ -687,26 +693,28 @@ export function DoctorDashboardView({
       setNewDoctorPassword('');
       setNewDoctorEmail('');
       setEditingLoginEmail(false);
-      const senderHint = FIREBASE_AUTH_DOMAIN ? `noreply@${FIREBASE_AUTH_DOMAIN}` : 'Firebase';
-      if (!provisioned.verificationSent) {
+      const onboarding = await triggerDoctorOnboarding({
+        event: 'doctor_credentials_updated',
+        doctorId: editingDoctor.doctorId,
+        doctorName: docName.trim() || editingDoctor.name,
+        title: docTitle.trim() || editingDoctor.title,
+        specialty: docSpecialty.trim() || editingDoctor.specialty,
+        bio: docBio.trim() || editingDoctor.bio,
+        email: provisioned.email,
+      });
+      if (onboarding.ok) {
         onToast(
-          'error',
-          'Email updated, but link failed to send',
-          `Account switched to ${provisioned.email}, but Firebase could not send the verification email: ${provisioned.verificationError || 'Please try Resend Verification Email on /doctor.'}`,
-        );
-      } else if (sendResetOnEmailUpdate && !resetSent) {
-        onToast(
-          'info',
-          'Verification sent; reset link skipped',
-          `Verification email sent to ${provisioned.email} (check Spam/Junk from ${senderHint}). Password reset could not be sent: ${resetError}`,
+          'success',
+          'Doctor saved and onboarding email sent',
+          sendResetOnEmailUpdate && !resetSent
+            ? `Onboarding email sent to ${provisioned.email} via n8n. Optional Firebase reset email failed: ${resetError}`
+            : `Login switched to ${provisioned.email} and the onboarding email was sent via n8n.`,
         );
       } else {
         onToast(
-          'success',
-          'Doctor email updated & link sent',
-          resetSent
-            ? `Verification and password setup links were requested for ${provisioned.email}. Check Spam/Junk for ${senderHint}.`
-            : `Verification link requested for ${provisioned.email}. Ask the doctor to check Spam/Junk for ${senderHint}.`,
+          'error',
+          'Doctor saved, but onboarding email could not be sent',
+          onboarding.error || 'Please check your n8n webhook configuration and try again.',
         );
       }
       await onRefresh();
@@ -714,6 +722,97 @@ export function DoctorDashboardView({
       onToast('error', 'Could not update doctor email', mapAuthError(err));
     } finally {
       setUpdatingDoctorEmail(false);
+    }
+  }
+
+  async function triggerDoctorOnboarding(input: {
+    event: 'doctor_created' | 'doctor_credentials_updated';
+    doctorId: string;
+    doctorName: string;
+    title: string;
+    specialty: string;
+    bio: string;
+    email: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    const cleanEmail = input.email.trim();
+    const portalUrl = `${window.location.origin}/doctor`;
+    const clinicName = getClinicDisplayName(publicSettings.businessName);
+    const sentAt = new Date().toISOString();
+    const safeSummary = JSON.stringify({
+      event: input.event,
+      clinicName,
+      doctorId: input.doctorId,
+      doctorName: input.doctorName,
+      title: input.title ?? '',
+      specialty: input.specialty ?? '',
+      email: cleanEmail,
+      username: cleanEmail,
+      portalUrl,
+      sentAt,
+    });
+    const fallbackExecId = generateId('doc_onboard');
+    try {
+      const currentAdmin = auth.currentUser;
+      if (!currentAdmin) {
+        return { ok: false, error: 'You must be signed in as a verified admin.' };
+      }
+      const idToken = await currentAdmin.getIdToken();
+      const result = await sendDoctorOnboardingToN8n(
+        {
+          event: input.event,
+          clinicName,
+          doctorId: input.doctorId,
+          doctorName: input.doctorName,
+          title: input.title ?? '',
+          specialty: input.specialty ?? '',
+          bio: input.bio ?? '',
+          email: cleanEmail,
+          username: cleanEmail,
+          portalUrl,
+          sentAt,
+          mode: 'production',
+        },
+        idToken,
+      );
+
+      const errorText = result.error || result.message || 'n8n webhook did not confirm email delivery.';
+
+      // Log strictly safe metadata (never passwords, tokens, or setup URLs).
+      await recordAutomationLog({
+        executionId: result.executionId || fallbackExecId,
+        workflowName: 'Doctor Portal Onboarding',
+        leadId: input.doctorId,
+        status: result.success && result.emailSent ? 'Success' : 'Failed',
+        responseMessage: result.success && result.emailSent
+          ? result.message || 'Doctor onboarding email sent'
+          : errorText,
+        errorDetails: result.success && result.emailSent ? '' : errorText,
+        payloadSummary: safeSummary,
+        httpStatus: result.httpStatus || 0,
+        endpointType: result.endpointType || 'production',
+      }).catch(() => {});
+
+      if (result.success && result.emailSent) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: result.httpStatus ? `HTTP ${result.httpStatus}: ${errorText}` : errorText,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to reach onboarding webhook.';
+      await recordAutomationLog({
+        executionId: fallbackExecId,
+        workflowName: 'Doctor Portal Onboarding',
+        leadId: input.doctorId,
+        status: 'Failed',
+        responseMessage: message.slice(0, 600),
+        errorDetails: message.slice(0, 600),
+        payloadSummary: safeSummary,
+        httpStatus: 0,
+        endpointType: 'production',
+      }).catch(() => {});
+      return { ok: false, error: message };
     }
   }
 
@@ -765,7 +864,6 @@ export function DoctorDashboardView({
           editingDoctor?.loginEmail ||
           '';
 
-        let provisionedVerification: { sent: boolean; error?: string } | null = null;
         if (shouldProvisionLogin) {
           const provisioned = await provisionDoctorAuthAccount(
             docName.trim(),
@@ -774,10 +872,6 @@ export function DoctorDashboardView({
           );
           finalLinkedUid = provisioned.uid;
           finalLoginEmail = provisioned.email;
-          provisionedVerification = {
-            sent: provisioned.verificationSent,
-            error: provisioned.verificationError,
-          };
           await createDoctorUserProfile({
             uid: provisioned.uid,
             name: docName.trim(),
@@ -810,18 +904,26 @@ export function DoctorDashboardView({
         setDocLoginPassword('');
         setDoctorModalOpen(false);
         if (shouldProvisionLogin) {
-          const senderHint = FIREBASE_AUTH_DOMAIN ? `noreply@${FIREBASE_AUTH_DOMAIN}` : 'Firebase';
-          if (provisionedVerification && !provisionedVerification.sent) {
+          const onboarding = await triggerDoctorOnboarding({
+            event: 'doctor_created',
+            doctorId,
+            doctorName: docName.trim(),
+            title: docTitle.trim(),
+            specialty: docSpecialty.trim(),
+            bio: docBio.trim(),
+            email: finalLoginEmail,
+          });
+          if (onboarding.ok) {
             onToast(
-              'error',
-              'Doctor created, but email failed to send',
-              `Account ${finalLoginEmail} was created, but Firebase did not send the verification email: ${provisionedVerification.error || 'Have the doctor click Resend Verification Email on /doctor.'}`,
+              'success',
+              'Doctor saved and onboarding email sent',
+              `Account ${finalLoginEmail} was saved and the onboarding email was sent via n8n.`,
             );
           } else {
             onToast(
-              'success',
-              isNew ? 'Doctor & login account created' : 'Doctor login account created',
-              `Verification link sent to ${finalLoginEmail}. Check Spam/Junk for ${senderHint}.`,
+              'error',
+              'Doctor saved, but onboarding email could not be sent',
+              onboarding.error || 'Please check your n8n webhook configuration and try again.',
             );
           }
         } else {
@@ -2700,11 +2802,12 @@ export function DoctorDashboardView({
                           </div>
                           {FIREBASE_AUTH_DOMAIN ? (
                             <p className="text-[11px] text-[#596B70] leading-relaxed">
-                              Firebase verification &amp; reset emails arrive from{' '}
+                              Onboarding emails are sent through your Meridian Desk n8n workflow.
+                              Password reset emails sent on request arrive from{' '}
                               <span className="font-mono-data text-[#103B3E]">
                                 noreply@{FIREBASE_AUTH_DOMAIN}
                               </span>
-                              . Ask the doctor to check Spam, Junk, or Promotions if it doesn&apos;t appear in their inbox.
+                              .
                             </p>
                           ) : null}
 
@@ -2713,12 +2816,12 @@ export function DoctorDashboardView({
                             <div className="pt-3 border-t border-[#E4E9E5] space-y-3">
                               <div>
                                 <p className="text-xs font-semibold text-[#103B3E]">
-                                  Switch Login Email &amp; Send Link
+                                  Switch Login Email &amp; Send Onboarding Email
                                 </p>
                                 <p className="text-[11px] text-[#596B70] mt-0.5 leading-relaxed">
                                   Creates a new Doctor Portal login for the updated email, revokes
                                   the previous account&apos;s access to this doctor&apos;s patients,
-                                  and emails a verification &amp; password setup link.
+                                  and sends the Meridian Desk onboarding email via n8n.
                                 </p>
                               </div>
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2888,8 +2991,8 @@ export function DoctorDashboardView({
                           </div>
                           <p className="sm:col-span-2 text-[11px] text-[#596B70] leading-relaxed">
                             The password is sent straight to Authentication and never stored in the
-                            database. A verification link will be emailed to the doctor for their
-                            first sign-in.
+                            database. Saving sends the Meridian Desk onboarding email via n8n with
+                            the doctor profile and portal link.
                           </p>
                         </div>
                       ) : null}
