@@ -35,6 +35,15 @@ import {
   getDoctorOnboardingUrl,
   sendDoctorOnboardingWebhook,
 } from './services/doctorOnboardingService.ts';
+import {
+  isProposalApiTokenConfigured,
+  isProposalDecisionConfigured,
+  isProposalListConfigured,
+  listTimeProposals,
+  proposalDecisionSchema,
+  proposalIdParamSchema,
+  submitTimeProposalDecision,
+} from './services/timeProposalService.ts';
 import { verifyVerifiedAdminRequest } from './services/firebaseAuthVerify.ts';
 
 function timingSafeEquals(a: string, b: string): boolean {
@@ -85,6 +94,9 @@ app.get('/api/integrations/status', (_req: Request, res: Response) => {
     n8nFollowupStopUrl: getFollowupStopUrl(),
     n8nDoctorOnboardingConfigured: true,
     n8nDoctorOnboardingUrl: getDoctorOnboardingUrl('production'),
+    n8nProposalListConfigured: isProposalListConfigured(),
+    n8nProposalDecisionConfigured: isProposalDecisionConfigured(),
+    n8nProposalApiTokenConfigured: isProposalApiTokenConfigured(),
     n8nAuthHeaderConfigured: Boolean(process.env.N8N_WEBHOOK_SECRET?.trim()),
     n8nCallbackSecretConfigured: Boolean(process.env.N8N_CALLBACK_SECRET?.trim()),
     followupWebhookConfigured: true,
@@ -302,6 +314,121 @@ app.post('/api/n8n/doctor-onboarding', async (req: Request, res: Response) => {
       emailSent: false,
       doctorId: parsed.data.doctorId,
       error: 'Unexpected server error while sending doctor onboarding email.',
+    });
+  }
+});
+
+// H. Appointment Time Proposals (Verified Admin Only)
+app.get('/api/admin/time-proposals', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedAdminRequest(
+    req,
+    'manage appointment time proposals',
+  );
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({
+      ok: false,
+      configured: isProposalListConfigured(),
+      code: 'UNAUTHORIZED',
+      proposals: [],
+      error: authResult.error,
+    });
+    return;
+  }
+
+  try {
+    const out = await listTimeProposals();
+    res.status(out.statusCode).json(out.body);
+  } catch (err) {
+    console.error(
+      'Unexpected error listing time proposals:',
+      err instanceof Error ? err.message : 'Unknown error',
+    );
+    res.status(500).json({
+      ok: false,
+      configured: isProposalListConfigured(),
+      code: 'N8N_UNAVAILABLE',
+      proposals: [],
+      error: 'Unexpected server error while loading appointment time proposals.',
+    });
+  }
+});
+
+app.post('/api/admin/time-proposals/:id/decision', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedAdminRequest(
+    req,
+    'manage appointment time proposals',
+  );
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({
+      ok: false,
+      configured: isProposalDecisionConfigured(),
+      code: 'UNAUTHORIZED',
+      calendarUpdated: false,
+      emailSent: false,
+      error: authResult.error,
+    });
+    return;
+  }
+
+  const idParsed = proposalIdParamSchema.safeParse(req.params.id);
+  if (!idParsed.success) {
+    res.status(400).json({
+      ok: false,
+      configured: isProposalDecisionConfigured(),
+      code: 'INVALID_REQUEST',
+      calendarUpdated: false,
+      emailSent: false,
+      error: 'Invalid proposal ID.',
+    });
+    return;
+  }
+
+  const bodyParsed = proposalDecisionSchema.safeParse(req.body);
+  if (!bodyParsed.success) {
+    res.status(400).json({
+      ok: false,
+      configured: isProposalDecisionConfigured(),
+      code: 'INVALID_REQUEST',
+      calendarUpdated: false,
+      emailSent: false,
+      error: 'Decision must be either "accept" or "reject".',
+      details: bodyParsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  if (bodyParsed.data.proposalId && bodyParsed.data.proposalId !== idParsed.data) {
+    res.status(400).json({
+      ok: false,
+      configured: isProposalDecisionConfigured(),
+      code: 'INVALID_REQUEST',
+      calendarUpdated: false,
+      emailSent: false,
+      error: 'Proposal ID in request body does not match route parameter.',
+    });
+    return;
+  }
+
+  try {
+    const out = await submitTimeProposalDecision({
+      proposalId: idParsed.data,
+      decision: bodyParsed.data.decision,
+      decidedByEmail: authResult.email,
+    });
+    res.status(out.statusCode).json(out.body);
+  } catch (err) {
+    console.error(
+      'Unexpected error deciding time proposal:',
+      err instanceof Error ? err.message : 'Unknown error',
+    );
+    res.status(500).json({
+      ok: false,
+      configured: isProposalDecisionConfigured(),
+      code: 'N8N_UNAVAILABLE',
+      proposalId: idParsed.data,
+      calendarUpdated: false,
+      emailSent: false,
+      error: 'Unexpected server error while processing the proposal decision.',
     });
   }
 });

@@ -7,10 +7,12 @@ export function statusTextClass(status: string): string {
     case 'Sent':
     case 'Completed':
     case 'Qualified':
+    case 'Accepted':
       return 'text-emerald-700 font-medium';
     case 'Appointment Requested':
     case 'Pending Confirmation':
     case 'Pending':
+    case 'Needs Review':
     case 'Scheduled':
     case 'Rescheduled':
     case 'Active':
@@ -18,6 +20,7 @@ export function statusTextClass(status: string): string {
       return 'text-amber-700 font-medium';
     case 'Lost':
     case 'Cancelled':
+    case 'Rejected':
     case 'Failed':
     case 'Escalated':
     case 'Opted Out':

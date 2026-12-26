@@ -6,6 +6,9 @@ import type {
   IntegrationStatus,
   N8nLeadIntakeResponse,
   PublicSettings,
+  TimeProposalDecision,
+  TimeProposalDecisionResponse,
+  TimeProposalsListResponse,
   WebhookMode,
 } from '../types';
 
@@ -351,4 +354,98 @@ export async function fetchIntegrationStatus(): Promise<IntegrationStatus> {
     throw new Error(`Unable to fetch integration status (HTTP ${response.status})`);
   }
   return (await response.json()) as IntegrationStatus;
+}
+
+export async function fetchAdminTimeProposals(
+  idToken: string,
+): Promise<TimeProposalsListResponse> {
+  const response = await fetch('/api/admin/time-proposals', {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+
+  const data = (await response.json().catch(() => ({}))) as Partial<TimeProposalsListResponse>;
+  if (response.status === 401 || response.status === 403) {
+    return {
+      ok: false,
+      configured: data.configured ?? true,
+      code: 'UNAUTHORIZED',
+      httpStatus: response.status,
+      proposals: [],
+      error: data.error || 'Only verified administrators can view appointment time proposals.',
+    };
+  }
+  if (data.code === 'NOT_CONFIGURED' || data.code === 'INVALID_CONFIG' || data.configured === false) {
+    return {
+      ok: false,
+      configured: false,
+      code: data.code || 'NOT_CONFIGURED',
+      httpStatus: response.status,
+      proposals: [],
+      error: data.error || 'Appointment Time Proposals integration is not configured yet.',
+    };
+  }
+  if (!response.ok || data.ok === false) {
+    return {
+      ok: false,
+      configured: data.configured ?? true,
+      code: data.code || 'N8N_UNAVAILABLE',
+      httpStatus: response.status,
+      proposals: [],
+      error: data.error || `Failed to load proposals (HTTP ${response.status}).`,
+    };
+  }
+  return {
+    ok: true,
+    configured: true,
+    executionId: data.executionId,
+    httpStatus: data.httpStatus ?? response.status,
+    proposals: Array.isArray(data.proposals) ? data.proposals : [],
+  };
+}
+
+export async function submitAdminTimeProposalDecision(
+  proposalId: string,
+  decision: TimeProposalDecision,
+  idToken: string,
+): Promise<TimeProposalDecisionResponse> {
+  const response = await fetch(
+    `/api/admin/time-proposals/${encodeURIComponent(proposalId)}/decision`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        proposalId,
+        decision,
+      }),
+    },
+  );
+
+  const data = (await response.json().catch(() => ({}))) as Partial<TimeProposalDecisionResponse>;
+  return {
+    ok: Boolean(response.ok && data.ok !== false),
+    configured: data.configured ?? true,
+    partialSuccess: Boolean(data.partialSuccess),
+    code:
+      data.code ||
+      (response.status === 401 || response.status === 403 ? 'UNAUTHORIZED' : undefined),
+    executionId: data.executionId,
+    httpStatus: data.httpStatus ?? response.status,
+    proposalId: data.proposalId || proposalId,
+    status: data.status,
+    calendarUpdated: Boolean(data.calendarUpdated),
+    emailSent: Boolean(data.emailSent),
+    message: data.message,
+    warning: data.warning,
+    error:
+      data.error ||
+      (!response.ok ? `Request failed with HTTP ${response.status}.` : undefined),
+  };
 }

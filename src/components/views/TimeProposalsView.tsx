@@ -1,0 +1,1035 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CalendarClock,
+  CheckCircle2,
+  ExternalLink,
+  Loader2,
+  Mail,
+  Phone,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  fetchAdminTimeProposals,
+  submitAdminTimeProposalDecision,
+} from '../../lib/api';
+import { auth } from '../../lib/firebase';
+import { StatusLabel } from '../StatusLabel';
+import type {
+  TimeProposalDecision,
+  TimeProposalDecisionResponse,
+  TimeProposalErrorCode,
+  TimeProposalRecord,
+  TimeProposalStatus,
+  UserRole,
+} from '../../types';
+
+interface Props {
+  userRole: UserRole;
+  onPendingCountChange?: (count: number) => void;
+  onToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
+}
+
+const STATUS_DISPLAY: Record<TimeProposalStatus, string> = {
+  pending: 'Pending',
+  accepted: 'Accepted',
+  rejected: 'Rejected',
+  needs_review: 'Needs Review',
+};
+
+const STATUS_SORT_WEIGHT: Record<TimeProposalStatus, number> = {
+  pending: 0,
+  needs_review: 1,
+  accepted: 2,
+  rejected: 3,
+};
+
+function formatRangeInZone(startIso: string, endIso: string, timeZone: string): {
+  primary: string;
+  secondary: string;
+} {
+  if (!startIso) {
+    return { primary: 'Not provided', secondary: '' };
+  }
+  const startDate = new Date(startIso);
+  if (Number.isNaN(startDate.getTime())) {
+    return { primary: startIso, secondary: '' };
+  }
+  const safeZone = (() => {
+    if (!timeZone) return undefined;
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone });
+      return timeZone;
+    } catch {
+      return undefined;
+    }
+  })();
+
+  const dateFmt = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    ...(safeZone ? { timeZone: safeZone } : {}),
+  });
+  const timeFmt = new Intl.DateTimeFormat(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+    ...(safeZone ? { timeZone: safeZone } : {}),
+  });
+
+  const primary = dateFmt.format(startDate);
+  let secondary = timeFmt.format(startDate);
+  if (endIso) {
+    const endDate = new Date(endIso);
+    if (!Number.isNaN(endDate.getTime())) {
+      secondary = `${secondary} – ${timeFmt.format(endDate)}`;
+    }
+  }
+  return { primary, secondary };
+}
+
+function formatReceivedAt(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(d);
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  if (!value) return false;
+  return !Number.isNaN(new Date(value).getTime());
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function TimeProposalsView({
+  userRole,
+  onPendingCountChange,
+  onToast,
+}: Props) {
+  const [proposals, setProposals] = useState<TimeProposalRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [configured, setConfigured] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [loadErrorCode, setLoadErrorCode] = useState<TimeProposalErrorCode | ''>('');
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | TimeProposalStatus>('all');
+
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [confirmDecision, setConfirmDecision] = useState<TimeProposalDecision | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [decisionBanner, setDecisionBanner] = useState<{
+    proposalId: string;
+    tone: 'success' | 'warning' | 'error';
+    title: string;
+    detail: string;
+  } | null>(null);
+
+  const submittingRef = useRef(false);
+
+  const isAdmin = userRole === 'admin';
+
+  const loadProposals = useCallback(async () => {
+    if (!isAdmin) {
+      setLoading(false);
+      setLoadError('Only verified administrators can view and manage appointment time proposals.');
+      setLoadErrorCode('UNAUTHORIZED');
+      return;
+    }
+
+    setLoading(true);
+    setLoadError('');
+    setLoadErrorCode('');
+    try {
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        setLoadError('Please sign in with an administrator account to load proposals.');
+        setLoadErrorCode('UNAUTHORIZED');
+        setProposals([]);
+        onPendingCountChange?.(0);
+        return;
+      }
+
+      const idToken = await currentUser.getIdToken();
+      const res = await fetchAdminTimeProposals(idToken);
+      setConfigured(res.configured !== false);
+
+      if (!res.ok) {
+        setProposals([]);
+        onPendingCountChange?.(0);
+        setLoadErrorCode(res.code || 'N8N_UNAVAILABLE');
+        setLoadError(
+          res.error ||
+            (res.configured === false
+              ? 'Appointment Time Proposals integration is not configured yet.'
+              : 'Failed to load appointment time proposals.'),
+        );
+        return;
+      }
+
+      const list = Array.isArray(res.proposals) ? res.proposals : [];
+      setProposals(list);
+      const pendingCount = list.filter(
+        (p) => p.status === 'pending' || p.status === 'needs_review',
+      ).length;
+      onPendingCountChange?.(pendingCount);
+    } catch (err) {
+      setProposals([]);
+      onPendingCountChange?.(0);
+      setLoadErrorCode('N8N_UNAVAILABLE');
+      setLoadError(
+        err instanceof Error ? err.message : 'Failed to load appointment time proposals.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [isAdmin, onPendingCountChange]);
+
+  useEffect(() => {
+    void loadProposals();
+  }, [loadProposals]);
+
+  const counts = useMemo(() => {
+    const out = { pending: 0, needs_review: 0, accepted: 0, rejected: 0 };
+    for (const p of proposals) {
+      out[p.status] += 1;
+    }
+    return out;
+  }, [proposals]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return [...proposals]
+      .filter((p) => {
+        if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+        if (!q) return true;
+        return (
+          p.customerName.toLowerCase().includes(q) ||
+          p.customerEmail.toLowerCase().includes(q) ||
+          p.phone.toLowerCase().includes(q) ||
+          p.leadId.toLowerCase().includes(q) ||
+          p.service.toLowerCase().includes(q) ||
+          p.id.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const weightDiff = STATUS_SORT_WEIGHT[a.status] - STATUS_SORT_WEIGHT[b.status];
+        if (weightDiff !== 0) return weightDiff;
+        const tA = new Date(a.receivedAt || a.proposedStart || 0).getTime() || 0;
+        const tB = new Date(b.receivedAt || b.proposedStart || 0).getTime() || 0;
+        return tB - tA;
+      });
+  }, [proposals, search, statusFilter]);
+
+  const selected = useMemo(
+    () => proposals.find((p) => p.id === selectedId) || null,
+    [proposals, selectedId],
+  );
+
+  const selectedCanAccept = Boolean(
+    selected &&
+      (selected.status === 'pending' || selected.status === 'needs_review') &&
+      isValidIsoTimestamp(selected.proposedStart) &&
+      isValidIsoTimestamp(selected.proposedEnd) &&
+      selected.parseStatus.toLowerCase() === 'ready',
+  );
+
+  const selectedCanReject = Boolean(
+    selected && (selected.status === 'pending' || selected.status === 'needs_review'),
+  );
+
+  async function executeDecision(decision: TimeProposalDecision) {
+    if (!selected || submitting || submittingRef.current) return;
+    if (decision === 'accept' && !selectedCanAccept) return;
+
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      setDecisionBanner({
+        proposalId: selected.id,
+        tone: 'error',
+        title: 'Unauthorized administrator',
+        detail: 'Your session expired. Sign in again as a verified administrator.',
+      });
+      setConfirmDecision(null);
+      return;
+    }
+
+    submittingRef.current = true;
+    setSubmitting(true);
+    setDecisionBanner(null);
+
+    try {
+      const idToken = await currentUser.getIdToken();
+      const res: TimeProposalDecisionResponse = await submitAdminTimeProposalDecision(
+        selected.id,
+        decision,
+        idToken,
+      );
+
+      if (res.code === 'NOT_CONFIGURED' || res.configured === false) {
+        setConfigured(false);
+        setDecisionBanner({
+          proposalId: selected.id,
+          tone: 'error',
+          title: 'Integration not configured',
+          detail:
+            res.error ||
+            'Set N8N_PROPOSAL_DECISION_WEBHOOK_URL and N8N_PROPOSAL_API_TOKEN on the server.',
+        });
+        onToast('error', 'Not configured', res.error || 'n8n decision webhook is not configured.');
+        return;
+      }
+
+      if (res.code === 'ALREADY_PROCESSED' || res.code === 'ALREADY_PROCESSING') {
+        setDecisionBanner({
+          proposalId: selected.id,
+          tone: 'warning',
+          title: 'Proposal already processed',
+          detail: res.error || 'This proposal was already decided. Refreshing list…',
+        });
+        onToast('info', 'Proposal already processed', res.error);
+        await loadProposals();
+        return;
+      }
+
+      if (res.code === 'UNAUTHORIZED') {
+        setDecisionBanner({
+          proposalId: selected.id,
+          tone: 'error',
+          title: 'Unauthorized administrator',
+          detail: res.error || 'Only verified administrators can accept or reject proposals.',
+        });
+        onToast('error', 'Unauthorized', res.error);
+        return;
+      }
+
+      if (res.code === 'CALENDAR_UPDATE_FAILED') {
+        // Never mark Accepted if Calendar update failed.
+        setDecisionBanner({
+          proposalId: selected.id,
+          tone: 'error',
+          title: 'Calendar update failed',
+          detail:
+            res.error ||
+            'Google Calendar could not be updated, so this proposal remains pending and was not marked Accepted.',
+        });
+        onToast('error', 'Calendar update failed', res.error);
+        return;
+      }
+
+      if (res.partialSuccess && res.code === 'EMAIL_FAILED') {
+        const accepted = res.status === 'accepted';
+        setDecisionBanner({
+          proposalId: selected.id,
+          tone: 'warning',
+          title: accepted
+            ? 'Calendar updated — patient email failed'
+            : 'Proposal rejected — patient email failed',
+          detail:
+            `${res.message || ''} ${res.warning ? `Details: ${res.warning}` : ''}`.trim(),
+        });
+        onToast(
+          'info',
+          accepted ? 'Accepted (email failed)' : 'Rejected (email failed)',
+          res.warning || res.message,
+        );
+        await loadProposals();
+        return;
+      }
+
+      if (!res.ok) {
+        setDecisionBanner({
+          proposalId: selected.id,
+          tone: 'error',
+          title: 'n8n integration unavailable',
+          detail: res.error || 'Unable to complete the proposal decision.',
+        });
+        onToast('error', 'Action failed', res.error);
+        return;
+      }
+
+      setDecisionBanner({
+        proposalId: selected.id,
+        tone: 'success',
+        title: decision === 'accept' ? 'Proposed time accepted' : 'Proposed time rejected',
+        detail:
+          res.message ||
+          (decision === 'accept'
+            ? 'The existing Google Calendar event was updated and the patient was emailed.'
+            : 'The original Google Calendar event was left unchanged and the patient was emailed.'),
+      });
+      onToast(
+        'success',
+        decision === 'accept' ? 'Proposed time accepted' : 'Proposed time rejected',
+        res.message,
+      );
+      await loadProposals();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach server.';
+      setDecisionBanner({
+        proposalId: selected.id,
+        tone: 'error',
+        title: 'Decision request failed',
+        detail: msg,
+      });
+      onToast('error', 'Decision request failed', msg);
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+      setConfirmDecision(null);
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Summary Strip */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900">Appointment Time Proposals</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Review patient-proposed Google Calendar reschedules. A proposal is not confirmed until accepted and updated in Google Calendar.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadProposals()}
+          disabled={loading || submitting}
+          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 self-start sm:self-auto cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh Proposals
+        </button>
+      </div>
+
+      {/* Status Metric Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <button
+          type="button"
+          onClick={() => setStatusFilter('pending')}
+          className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+            statusFilter === 'pending'
+              ? 'bg-amber-50 border-amber-300'
+              : 'bg-white border-slate-200 hover:border-slate-300'
+          }`}
+        >
+          <p className="text-xs font-medium text-slate-500">Pending</p>
+          <p className="text-2xl font-semibold text-amber-700 mt-1 tabular-nums">
+            {counts.pending}
+          </p>
+        </button>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('needs_review')}
+          className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+            statusFilter === 'needs_review'
+              ? 'bg-amber-50 border-amber-300'
+              : 'bg-white border-slate-200 hover:border-slate-300'
+          }`}
+        >
+          <p className="text-xs font-medium text-slate-500">Needs Review</p>
+          <p className="text-2xl font-semibold text-slate-800 mt-1 tabular-nums">
+            {counts.needs_review}
+          </p>
+        </button>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('accepted')}
+          className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+            statusFilter === 'accepted'
+              ? 'bg-emerald-50 border-emerald-300'
+              : 'bg-white border-slate-200 hover:border-slate-300'
+          }`}
+        >
+          <p className="text-xs font-medium text-slate-500">Accepted</p>
+          <p className="text-2xl font-semibold text-emerald-700 mt-1 tabular-nums">
+            {counts.accepted}
+          </p>
+        </button>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('rejected')}
+          className={`text-left p-4 rounded-xl border transition-colors cursor-pointer ${
+            statusFilter === 'rejected'
+              ? 'bg-red-50 border-red-300'
+              : 'bg-white border-slate-200 hover:border-slate-300'
+          }`}
+        >
+          <p className="text-xs font-medium text-slate-500">Rejected</p>
+          <p className="text-2xl font-semibold text-red-700 mt-1 tabular-nums">
+            {counts.rejected}
+          </p>
+        </button>
+      </div>
+
+      {/* Filters */}
+      <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search by patient name, email, phone, Lead ID, or service…"
+            className="w-full pl-9 pr-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'pending', label: 'Pending' },
+              { id: 'needs_review', label: 'Needs Review' },
+              { id: 'accepted', label: 'Accepted' },
+              { id: 'rejected', label: 'Rejected' },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setStatusFilter(tab.id)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+                statusFilter === tab.id
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* State Panels */}
+      {!isAdmin ? (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-6 flex items-start gap-3">
+          <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-red-900">Unauthorized administrator</h3>
+            <p className="text-xs text-red-800 leading-relaxed">
+              Only verified administrators can view, accept, or reject patient-proposed appointment times.
+            </p>
+          </div>
+        </div>
+      ) : loading ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-12 flex flex-col items-center justify-center gap-2 text-slate-500">
+          <Loader2 className="w-5 h-5 animate-spin text-slate-700" />
+          <p className="text-sm">Loading appointment time proposals…</p>
+        </div>
+      ) : !configured || loadErrorCode === 'NOT_CONFIGURED' || loadErrorCode === 'INVALID_CONFIG' ? (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-6 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="space-y-2">
+            <h3 className="text-sm font-semibold text-amber-900">
+              Time Proposals n8n integration not configured
+            </h3>
+            <p className="text-xs text-amber-900/90 leading-relaxed max-w-2xl">
+              {loadError ||
+                'Connect the n8n proposal list and decision webhooks on the server to load live patient proposals. No fake proposals or local approvals are shown.'}
+            </p>
+            <div className="text-[11px] font-mono text-amber-900 bg-white/70 border border-amber-200 rounded-lg p-3 space-y-1">
+              <div>N8N_PROPOSAL_LIST_WEBHOOK_URL</div>
+              <div>N8N_PROPOSAL_DECISION_WEBHOOK_URL</div>
+              <div>N8N_PROPOSAL_API_TOKEN</div>
+            </div>
+          </div>
+        </div>
+      ) : loadError ? (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-red-900">
+                {loadErrorCode === 'UNAUTHORIZED'
+                  ? 'Unauthorized administrator'
+                  : 'Failed to load proposals'}
+              </h3>
+              <p className="text-xs text-red-800 leading-relaxed">{loadError}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadProposals()}
+            className="px-3.5 py-2 text-xs font-medium bg-white text-red-800 border border-red-300 rounded-lg hover:bg-red-100 self-start sm:self-auto cursor-pointer"
+          >
+            Try Again
+          </button>
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center space-y-2">
+          <CalendarClock className="w-7 h-7 text-slate-400 mx-auto" />
+          <p className="text-sm font-medium text-slate-800">
+            {proposals.length === 0
+              ? 'No appointment time proposals yet'
+              : 'No proposals match your filter'}
+          </p>
+          <p className="text-xs text-slate-500 max-w-md mx-auto">
+            {proposals.length === 0
+              ? 'When a patient proposes a new time on a Google Calendar invite and n8n records it, the request will appear here for review.'
+              : 'Try switching status filters or clearing your search query.'}
+          </p>
+        </div>
+      ) : (
+        <>
+          {/* Desktop Table */}
+          <div className="hidden lg:block bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    <th className="py-3 px-4">Patient</th>
+                    <th className="py-3 px-3">Lead / Service</th>
+                    <th className="py-3 px-3">Original Time</th>
+                    <th className="py-3 px-3">Proposed Time</th>
+                    <th className="py-3 px-3">Time Zone</th>
+                    <th className="py-3 px-3">Received</th>
+                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-4 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {filtered.map((p) => {
+                    const orig = formatRangeInZone(p.originalStart, p.originalEnd, p.timeZone);
+                    const prop = formatRangeInZone(p.proposedStart, p.proposedEnd, p.timeZone);
+                    const isPending = p.status === 'pending';
+                    return (
+                      <tr
+                        key={p.id}
+                        onClick={() => {
+                          setSelectedId(p.id);
+                          setDecisionBanner(null);
+                        }}
+                        className={`cursor-pointer transition-colors hover:bg-slate-50 ${
+                          isPending ? 'bg-amber-50/30' : ''
+                        }`}
+                      >
+                        <td className="py-3.5 px-4">
+                          <div className="font-medium text-slate-900">{p.customerName}</div>
+                          <div className="text-slate-500 mt-0.5">{p.customerEmail || '—'}</div>
+                          {p.phone ? <div className="text-slate-500">{p.phone}</div> : null}
+                        </td>
+                        <td className="py-3.5 px-3">
+                          <div className="font-mono text-[11px] text-slate-700">
+                            {p.leadId || '—'}
+                          </div>
+                          <div className="text-slate-600 mt-0.5">{p.service || '—'}</div>
+                        </td>
+                        <td className="py-3.5 px-3 whitespace-nowrap">
+                          <div className="text-slate-800">{orig.primary}</div>
+                          {orig.secondary ? (
+                            <div className="text-slate-500 mt-0.5">{orig.secondary}</div>
+                          ) : null}
+                        </td>
+                        <td className="py-3.5 px-3 whitespace-nowrap">
+                          <div className="font-medium text-slate-900">{prop.primary}</div>
+                          {prop.secondary ? (
+                            <div className="text-[#164E52] font-medium mt-0.5">
+                              {prop.secondary}
+                            </div>
+                          ) : null}
+                        </td>
+                        <td className="py-3.5 px-3 text-slate-600 whitespace-nowrap">
+                          {p.timeZone}
+                        </td>
+                        <td className="py-3.5 px-3 text-slate-500 whitespace-nowrap">
+                          {formatReceivedAt(p.receivedAt)}
+                        </td>
+                        <td className="py-3.5 px-3">
+                          <StatusLabel status={STATUS_DISPLAY[p.status]} />
+                        </td>
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedId(p.id);
+                              setDecisionBanner(null);
+                            }}
+                            className="px-2.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-white cursor-pointer"
+                          >
+                            {isPending || p.status === 'needs_review' ? 'Review' : 'View'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Mobile / Tablet Cards */}
+          <div className="lg:hidden space-y-3">
+            {filtered.map((p) => {
+              const orig = formatRangeInZone(p.originalStart, p.originalEnd, p.timeZone);
+              const prop = formatRangeInZone(p.proposedStart, p.proposedEnd, p.timeZone);
+              const isPending = p.status === 'pending';
+              return (
+                <div
+                  key={p.id}
+                  onClick={() => {
+                    setSelectedId(p.id);
+                    setDecisionBanner(null);
+                  }}
+                  className={`p-4 rounded-xl border space-y-3 cursor-pointer ${
+                    isPending
+                      ? 'bg-amber-50/40 border-amber-200'
+                      : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate">
+                        {p.customerName}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">{p.customerEmail || '—'}</p>
+                      {p.phone ? <p className="text-xs text-slate-500">{p.phone}</p> : null}
+                    </div>
+                    <StatusLabel status={STATUS_DISPLAY[p.status]} />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 text-xs pt-2 border-t border-slate-200/70">
+                    <div>
+                      <p className="text-[11px] text-slate-500">Original</p>
+                      <p className="text-slate-800 mt-0.5">{orig.primary}</p>
+                      <p className="text-slate-500">{orig.secondary}</p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-slate-500">Proposed</p>
+                      <p className="font-medium text-slate-900 mt-0.5">{prop.primary}</p>
+                      <p className="font-medium text-[#164E52]">{prop.secondary}</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-slate-200/70">
+                    <span>
+                      {p.service || '—'} · {p.timeZone}
+                    </span>
+                    <span className="font-mono">{p.leadId || '—'}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {/* Proposal Detail Modal / Slide-over */}
+      {selected ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-end bg-slate-900/40 p-0 sm:p-4">
+          <div className="w-full sm:max-w-lg h-full sm:h-auto sm:max-h-[92vh] bg-white sm:rounded-2xl shadow-xl flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h3 className="text-base font-semibold text-slate-900 truncate">
+                    {selected.customerName}
+                  </h3>
+                  <StatusLabel status={STATUS_DISPLAY[selected.status]} />
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                  Proposal: {selected.id}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  setSelectedId(null);
+                  setConfirmDecision(null);
+                }}
+                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
+                aria-label="Close proposal details"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-5 flex-1">
+              {decisionBanner && decisionBanner.proposalId === selected.id ? (
+                <div
+                  className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
+                    decisionBanner.tone === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : decisionBanner.tone === 'warning'
+                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                        : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  {decisionBanner.tone === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  ) : decisionBanner.tone === 'warning' ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  )}
+                  <div className="space-y-1">
+                    <p className="font-semibold">{decisionBanner.title}</p>
+                    <p className="leading-relaxed">{decisionBanner.detail}</p>
+                  </div>
+                </div>
+              ) : null}
+
+              {selected.status === 'needs_review' ||
+              selected.parseStatus.toLowerCase() !== 'ready' ? (
+                <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">Proposal details need review</p>
+                    <p className="leading-relaxed">
+                      {selected.parseNote ||
+                        'The proposed date or time could not be verified automatically. Review the calendar notification before accepting.'}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Time Comparison */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50">
+                  <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
+                    Original Appointment
+                  </p>
+                  {(() => {
+                    const orig = formatRangeInZone(
+                      selected.originalStart,
+                      selected.originalEnd,
+                      selected.timeZone,
+                    );
+                    return (
+                      <div className="mt-1.5">
+                        <p className="text-sm font-semibold text-slate-900">{orig.primary}</p>
+                        <p className="text-xs text-slate-600 mt-0.5">{orig.secondary || '—'}</p>
+                      </div>
+                    );
+                  })()}
+                </div>
+                <div className="p-3.5 rounded-xl border border-[#C4A46B]/50 bg-[#FAF9F5]">
+                  <p className="text-[11px] font-medium uppercase tracking-wide text-[#164E52]">
+                    Proposed New Time
+                  </p>
+                  {(() => {
+                    const prop = formatRangeInZone(
+                      selected.proposedStart,
+                      selected.proposedEnd,
+                      selected.timeZone,
+                    );
+                    return (
+                      <div className="mt-1.5">
+                        <p className="text-sm font-semibold text-[#103B3E]">{prop.primary}</p>
+                        <p className="text-xs text-[#164E52] font-medium mt-0.5">
+                          {prop.secondary || '—'}
+                        </p>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+
+              {/* Patient Info */}
+              <div className="space-y-2.5">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Patient &amp; Treatment
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50/60 border border-slate-200 rounded-xl p-3.5">
+                  <div>
+                    <p className="text-slate-500">Patient Email</p>
+                    <p className="text-slate-900 font-medium mt-0.5 flex items-center gap-1.5 break-all">
+                      <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      {selected.customerEmail || '—'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Phone Number</p>
+                    <p className="text-slate-900 font-medium mt-0.5 flex items-center gap-1.5">
+                      <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      {selected.phone || '—'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Treatment / Service</p>
+                    <p className="text-slate-900 font-medium mt-0.5">{selected.service || '—'}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Time Zone</p>
+                    <p className="text-slate-900 font-medium mt-0.5">{selected.timeZone}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Proposal Received</p>
+                    <p className="text-slate-900 mt-0.5">{formatReceivedAt(selected.receivedAt)}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Parse Status</p>
+                    <p className="text-slate-900 mt-0.5 capitalize">{selected.parseStatus}</p>
+                  </div>
+                </div>
+              </div>
+
+              {/* References */}
+              <div className="space-y-2.5">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  References
+                </h4>
+                <div className="space-y-2 text-xs border border-slate-200 rounded-xl p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Lead Reference</span>
+                    <span className="font-mono text-slate-900">{selected.leadId || '—'}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Google Calendar Event</span>
+                    <span className="font-mono text-slate-900 truncate max-w-[240px]">
+                      {selected.calendarEventId || '—'}
+                    </span>
+                  </div>
+                  {isSafeHttpUrl(selected.calendarEventUrl) ? (
+                    <div className="pt-1 flex justify-end">
+                      <a
+                        href={selected.calendarEventUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-[#164E52] hover:underline"
+                      >
+                        Open Calendar Event
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Patient Notes */}
+              <div className="space-y-2">
+                <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Patient Notes
+                </h4>
+                <p className="text-xs text-slate-700 leading-relaxed border border-slate-200 rounded-xl p-3.5 bg-white whitespace-pre-wrap">
+                  {selected.notes || 'No notes provided with this proposal.'}
+                </p>
+              </div>
+
+              {selected.status === 'accepted' || selected.status === 'rejected' ? (
+                <div className="text-xs text-slate-500 border-t border-slate-200 pt-3 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Status: <strong className="text-slate-800">{STATUS_DISPLAY[selected.status]}</strong>
+                  </span>
+                  {selected.decidedAt ? (
+                    <span>Updated {formatReceivedAt(selected.decidedAt)}</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            {/* Footer Actions */}
+            {selected.status === 'pending' || selected.status === 'needs_review' ? (
+              <div className="px-5 py-4 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center sm:justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={!selectedCanReject || submitting}
+                  onClick={() => setConfirmDecision('reject')}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  Reject Proposed Time
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedCanAccept || submitting}
+                  onClick={() => setConfirmDecision('accept')}
+                  title={
+                    !selectedCanAccept
+                      ? 'Proposed time needs verified start/end timestamps before accepting.'
+                      : undefined
+                  }
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-lg hover:bg-[#103B3E] disabled:opacity-50 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Accept Proposed Time
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Confirmation Dialog */}
+      {selected && confirmDecision ? (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-200 p-6 space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="text-base font-semibold text-slate-900">
+                {confirmDecision === 'accept'
+                  ? 'Accept Proposed Time?'
+                  : 'Reject Proposed Time?'}
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {confirmDecision === 'accept'
+                  ? 'This will update the existing Google Calendar event to the proposed start and end times (preserving attendees and details), notify attendees, and send a confirmation email to the patient. No duplicate event will be created.'
+                  : 'This will mark the proposal Rejected, leave the original Google Calendar event unchanged (not cancelled), and send a polite email asking the patient to contact Meridian Desk Customer Support.'}
+              </p>
+            </div>
+
+            {(() => {
+              const prop = formatRangeInZone(
+                selected.proposedStart,
+                selected.proposedEnd,
+                selected.timeZone,
+              );
+              return (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+                  <div className="font-semibold text-slate-900">{selected.customerName}</div>
+                  <div className="text-slate-600">
+                    Proposed: {prop.primary}
+                    {prop.secondary ? ` · ${prop.secondary}` : ''} ({selected.timeZone})
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setConfirmDecision(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void executeDecision(confirmDecision)}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-lg disabled:opacity-50 cursor-pointer ${
+                  confirmDecision === 'accept'
+                    ? 'bg-[#164E52] hover:bg-[#103B3E]'
+                    : 'bg-red-600 hover:bg-red-700'
+                }`}
+              >
+                {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                {submitting
+                  ? 'Processing…'
+                  : confirmDecision === 'accept'
+                    ? 'Confirm Accept'
+                    : 'Confirm Reject'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

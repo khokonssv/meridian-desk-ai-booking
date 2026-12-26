@@ -73,7 +73,10 @@ export type AdminAuthResult =
  * Verifies a Firebase ID token (no IAM / no revocation check) and enforces that the caller
  * has a verified email address and the 'admin' role.
  */
-export async function verifyVerifiedAdminRequest(req: Request): Promise<AdminAuthResult> {
+export async function verifyVerifiedAdminRequest(
+  req: Request,
+  actionDescription = 'trigger doctor onboarding emails',
+): Promise<AdminAuthResult> {
   const header = req.headers.authorization || '';
   const match = /^Bearer\s+(.+)$/i.exec(header.trim());
   const idToken = match?.[1]?.trim() || '';
@@ -102,7 +105,7 @@ export async function verifyVerifiedAdminRequest(req: Request): Promise<AdminAut
     return {
       ok: false,
       statusCode: 403,
-      error: 'Email verification is required to send doctor onboarding emails.',
+      error: `Email verification is required to ${actionDescription}.`,
     };
   }
 
@@ -115,7 +118,7 @@ export async function verifyVerifiedAdminRequest(req: Request): Promise<AdminAut
     return {
       ok: false,
       statusCode: 403,
-      error: 'Only verified administrators can trigger doctor onboarding emails.',
+      error: `Only verified administrators can ${actionDescription}.`,
     };
   }
 

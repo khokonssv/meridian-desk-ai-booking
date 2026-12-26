@@ -1,0 +1,610 @@
+import { z } from 'zod';
+import { createExecutionId, isSafeExternalUrl } from './webhookClient.ts';
+
+export type TimeProposalStatus = 'pending' | 'accepted' | 'rejected' | 'needs_review';
+export type TimeProposalDecision = 'accept' | 'reject';
+
+export interface NormalizedTimeProposal {
+  id: string;
+  leadId: string;
+  customerName: string;
+  customerEmail: string;
+  phone: string;
+  service: string;
+  originalStart: string;
+  originalEnd: string;
+  proposedStart: string;
+  proposedEnd: string;
+  timeZone: string;
+  receivedAt: string;
+  notes: string;
+  calendarEventId: string;
+  calendarEventUrl: string;
+  status: TimeProposalStatus;
+  parseStatus: string;
+  parseNote: string;
+  decidedAt: string;
+  decidedBy: string;
+}
+
+export const proposalIdParamSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[a-zA-Z0-9_-]+$/, 'Invalid proposal ID format.');
+
+export const proposalDecisionSchema = z.object({
+  proposalId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(/^[a-zA-Z0-9_-]+$/)
+    .optional(),
+  decision: z.enum(['accept', 'reject']),
+});
+
+export function getProposalListWebhookUrl(): string {
+  return process.env.N8N_PROPOSAL_LIST_WEBHOOK_URL?.trim() || '';
+}
+
+export function getProposalDecisionWebhookUrl(): string {
+  return process.env.N8N_PROPOSAL_DECISION_WEBHOOK_URL?.trim() || '';
+}
+
+export function isProposalApiTokenConfigured(): boolean {
+  return Boolean(process.env.N8N_PROPOSAL_API_TOKEN?.trim());
+}
+
+export function isProposalListConfigured(): boolean {
+  return Boolean(getProposalListWebhookUrl());
+}
+
+export function isProposalDecisionConfigured(): boolean {
+  return Boolean(getProposalDecisionWebhookUrl());
+}
+
+function buildProposalHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+  const apiToken = process.env.N8N_PROPOSAL_API_TOKEN?.trim();
+  if (apiToken) {
+    headers.Authorization = `Bearer ${apiToken}`;
+  }
+  const webhookSecret = process.env.N8N_WEBHOOK_SECRET?.trim();
+  if (webhookSecret) {
+    headers['X-Webhook-Secret'] = webhookSecret;
+  }
+  return headers;
+}
+
+function cleanString(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (trimmed.toLowerCase() === 'undefined' || trimmed.toLowerCase() === 'null') {
+    return '';
+  }
+  return trimmed;
+}
+
+function sanitizeSafeUrl(value: unknown): string {
+  const raw = cleanString(value);
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function normalizeStatus(rawStatus: unknown, parseStatus: string): TimeProposalStatus {
+  const status = cleanString(rawStatus).toLowerCase().replace(/[\s-]+/g, '_');
+  if (status === 'accepted' || status === 'approved') return 'accepted';
+  if (status === 'rejected' || status === 'declined') return 'rejected';
+  if (
+    status === 'needs_review' ||
+    status === 'review' ||
+    status === 'manual_review' ||
+    status === 'parse_error' ||
+    status === 'failed'
+  ) {
+    return 'needs_review';
+  }
+  const parseNorm = parseStatus.toLowerCase().replace(/[\s-]+/g, '_');
+  if (parseNorm && parseNorm !== 'ready' && parseNorm !== 'ok' && parseNorm !== 'parsed') {
+    return 'needs_review';
+  }
+  return 'pending';
+}
+
+export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const id = cleanString(rec.id ?? rec.proposalId);
+  if (!id) return null;
+
+  const parseStatus = cleanString(rec.parseStatus) || 'ready';
+  const proposedStart = cleanString(rec.proposedStart ?? rec.proposedStartAt);
+  const proposedEnd = cleanString(rec.proposedEnd ?? rec.proposedEndAt);
+  let status = normalizeStatus(rec.status, parseStatus);
+
+  // If a pending proposal is missing valid proposed start/end times, flag it for review.
+  if (status === 'pending' && (!proposedStart || !proposedEnd)) {
+    status = 'needs_review';
+  }
+
+  return {
+    id,
+    leadId: cleanString(rec.leadId),
+    customerName: cleanString(rec.customerName ?? rec.patientName ?? rec.fullName) || 'Unknown Patient',
+    customerEmail: cleanString(rec.customerEmail ?? rec.patientEmail ?? rec.email),
+    phone: cleanString(rec.phone ?? rec.customerPhone ?? rec.patientPhone),
+    service: cleanString(rec.service ?? rec.treatment),
+    originalStart: cleanString(rec.originalStart ?? rec.originalStartAt),
+    originalEnd: cleanString(rec.originalEnd ?? rec.originalEndAt),
+    proposedStart,
+    proposedEnd,
+    timeZone: cleanString(rec.timeZone ?? rec.timezone) || 'UTC',
+    receivedAt: cleanString(rec.receivedAt ?? rec.proposalReceivedAt ?? rec.createdAt),
+    notes: cleanString(rec.notes ?? rec.patientNotes ?? rec.message),
+    calendarEventId: cleanString(rec.calendarEventId ?? rec.eventId),
+    calendarEventUrl: sanitizeSafeUrl(rec.calendarEventUrl ?? rec.eventUrl ?? rec.htmlLink),
+    status,
+    parseStatus,
+    parseNote: cleanString(rec.parseNote ?? rec.parseError ?? rec.reviewReason),
+    decidedAt: cleanString(rec.decidedAt ?? rec.updatedAt),
+    decidedBy: cleanString(rec.decidedBy),
+  };
+}
+
+function extractErrorMessage(parsed: Record<string, unknown> | null, rawText: string, status: number): string {
+  const fromBody =
+    (typeof parsed?.error === 'string' && parsed.error.trim()) ||
+    (typeof parsed?.message === 'string' && parsed.message.trim()) ||
+    '';
+  if (fromBody) return fromBody.slice(0, 500);
+  if (rawText.trim()) return rawText.trim().slice(0, 500);
+  return `n8n returned HTTP ${status || 'Error'}.`;
+}
+
+// Tracks in-flight decision requests per proposal ID to prevent duplicate concurrent forwards.
+const inFlightDecisions = new Set<string>();
+
+export async function listTimeProposals() {
+  const listUrl = getProposalListWebhookUrl();
+  const executionId = createExecutionId('prop_list');
+
+  if (!listUrl) {
+    return {
+      statusCode: 503,
+      body: {
+        ok: false,
+        configured: false,
+        code: 'NOT_CONFIGURED' as const,
+        executionId,
+        proposals: [] as NormalizedTimeProposal[],
+        error:
+          'Appointment Time Proposals integration is not configured. Set N8N_PROPOSAL_LIST_WEBHOOK_URL, N8N_PROPOSAL_DECISION_WEBHOOK_URL, and N8N_PROPOSAL_API_TOKEN on the server.',
+      },
+    };
+  }
+
+  if (!isSafeExternalUrl(listUrl)) {
+    return {
+      statusCode: 503,
+      body: {
+        ok: false,
+        configured: false,
+        code: 'INVALID_CONFIG' as const,
+        executionId,
+        proposals: [] as NormalizedTimeProposal[],
+        error: 'Configured N8N_PROPOSAL_LIST_WEBHOOK_URL is invalid or not permitted.',
+      },
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+
+  try {
+    const response = await fetch(listUrl, {
+      method: 'GET',
+      headers: buildProposalHeaders(),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    const rawText = await response.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const json: unknown = rawText ? JSON.parse(rawText) : null;
+      if (json && typeof json === 'object' && !Array.isArray(json)) {
+        parsed = json as Record<string, unknown>;
+      } else if (Array.isArray(json)) {
+        parsed = { ok: true, proposals: json };
+      }
+    } catch {
+      parsed = null;
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      return {
+        statusCode: 502,
+        body: {
+          ok: false,
+          configured: true,
+          code: 'UNAUTHORIZED' as const,
+          executionId,
+          httpStatus: response.status,
+          proposals: [] as NormalizedTimeProposal[],
+          error: 'n8n rejected the proposal API credentials. Verify N8N_PROPOSAL_API_TOKEN on the server.',
+        },
+      };
+    }
+
+    if (!response.ok || (parsed && parsed.ok === false)) {
+      return {
+        statusCode: 502,
+        body: {
+          ok: false,
+          configured: true,
+          code: 'N8N_UNAVAILABLE' as const,
+          executionId,
+          httpStatus: response.status,
+          proposals: [] as NormalizedTimeProposal[],
+          error: extractErrorMessage(parsed, rawText, response.status),
+        },
+      };
+    }
+
+    const rawList = Array.isArray(parsed?.proposals)
+      ? parsed.proposals
+      : Array.isArray(parsed?.data)
+        ? parsed.data
+        : [];
+    const proposals = rawList
+      .map(normalizeProposal)
+      .filter((item): item is NormalizedTimeProposal => item !== null);
+
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        configured: true,
+        executionId,
+        httpStatus: response.status,
+        proposals,
+      },
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    const timedOut = err instanceof Error && err.name === 'AbortError';
+    return {
+      statusCode: 502,
+      body: {
+        ok: false,
+        configured: true,
+        code: 'N8N_UNAVAILABLE' as const,
+        executionId,
+        proposals: [] as NormalizedTimeProposal[],
+        error: timedOut
+          ? 'Timed out while loading proposals from n8n.'
+          : 'Unable to reach the n8n proposals endpoint.',
+      },
+    };
+  }
+}
+
+export async function submitTimeProposalDecision(input: {
+  proposalId: string;
+  decision: TimeProposalDecision;
+  decidedByEmail: string;
+}) {
+  const decisionUrl = getProposalDecisionWebhookUrl();
+  const executionId = createExecutionId('prop_dec');
+
+  if (!decisionUrl) {
+    return {
+      statusCode: 503,
+      body: {
+        ok: false,
+        configured: false,
+        code: 'NOT_CONFIGURED' as const,
+        executionId,
+        proposalId: input.proposalId,
+        status: 'pending' as TimeProposalStatus,
+        calendarUpdated: false,
+        emailSent: false,
+        error:
+          'Appointment Time Proposal decision endpoint is not configured. Set N8N_PROPOSAL_DECISION_WEBHOOK_URL and N8N_PROPOSAL_API_TOKEN on the server.',
+      },
+    };
+  }
+
+  if (!isSafeExternalUrl(decisionUrl)) {
+    return {
+      statusCode: 503,
+      body: {
+        ok: false,
+        configured: false,
+        code: 'INVALID_CONFIG' as const,
+        executionId,
+        proposalId: input.proposalId,
+        status: 'pending' as TimeProposalStatus,
+        calendarUpdated: false,
+        emailSent: false,
+        error: 'Configured N8N_PROPOSAL_DECISION_WEBHOOK_URL is invalid or not permitted.',
+      },
+    };
+  }
+
+  if (inFlightDecisions.has(input.proposalId)) {
+    return {
+      statusCode: 409,
+      body: {
+        ok: false,
+        configured: true,
+        code: 'ALREADY_PROCESSING' as const,
+        executionId,
+        proposalId: input.proposalId,
+        status: 'pending' as TimeProposalStatus,
+        calendarUpdated: false,
+        emailSent: false,
+        error: 'A decision for this proposal is already being processed. Please wait.',
+      },
+    };
+  }
+
+  inFlightDecisions.add(input.proposalId);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+
+  try {
+    const response = await fetch(decisionUrl, {
+      method: 'POST',
+      headers: buildProposalHeaders(),
+      body: JSON.stringify({
+        proposalId: input.proposalId,
+        decision: input.decision,
+        decidedByEmail: input.decidedByEmail,
+        decidedAt: new Date().toISOString(),
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    const rawText = await response.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const json: unknown = rawText ? JSON.parse(rawText) : null;
+      if (json && typeof json === 'object' && !Array.isArray(json)) {
+        parsed = json as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+
+    const calendarUpdated = Boolean(parsed?.calendarUpdated === true);
+    const emailSent = Boolean(parsed?.emailSent === true);
+    const reportedStatus = cleanString(parsed?.status).toLowerCase();
+    const errorMsg = extractErrorMessage(parsed, rawText, response.status);
+    const alreadyProcessed =
+      response.status === 409 ||
+      parsed?.alreadyProcessed === true ||
+      /already\s+(processed|accepted|rejected|decided)/i.test(errorMsg);
+
+    if (alreadyProcessed) {
+      return {
+        statusCode: 409,
+        body: {
+          ok: false,
+          configured: true,
+          code: 'ALREADY_PROCESSED' as const,
+          executionId,
+          httpStatus: response.status,
+          proposalId: input.proposalId,
+          status:
+            reportedStatus === 'accepted' || reportedStatus === 'rejected'
+              ? (reportedStatus as TimeProposalStatus)
+              : ('pending' as TimeProposalStatus),
+          calendarUpdated,
+          emailSent,
+          error: errorMsg || 'This proposal has already been processed.',
+        },
+      };
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      return {
+        statusCode: 502,
+        body: {
+          ok: false,
+          configured: true,
+          code: 'UNAUTHORIZED' as const,
+          executionId,
+          httpStatus: response.status,
+          proposalId: input.proposalId,
+          status: 'pending' as TimeProposalStatus,
+          calendarUpdated: false,
+          emailSent: false,
+          error: 'n8n rejected the proposal API credentials. Verify N8N_PROPOSAL_API_TOKEN on the server.',
+        },
+      };
+    }
+
+    if (input.decision === 'accept') {
+      // Never mark accepted unless Calendar update actually succeeded.
+      if (!calendarUpdated) {
+        return {
+          statusCode: response.ok ? 502 : 502,
+          body: {
+            ok: false,
+            configured: true,
+            code: 'CALENDAR_UPDATE_FAILED' as const,
+            executionId,
+            httpStatus: response.status,
+            proposalId: input.proposalId,
+            status: 'pending' as TimeProposalStatus,
+            calendarUpdated: false,
+            emailSent,
+            error:
+              errorMsg ||
+              'Google Calendar update failed. The proposal remains pending and was not marked Accepted.',
+          },
+        };
+      }
+
+      // Calendar updated succeeded, but patient email failed — preserve Accepted state and report separately.
+      if (!emailSent) {
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            configured: true,
+            partialSuccess: true,
+            code: 'EMAIL_FAILED' as const,
+            executionId,
+            httpStatus: response.status,
+            proposalId: input.proposalId,
+            status: 'accepted' as TimeProposalStatus,
+            calendarUpdated: true,
+            emailSent: false,
+            message:
+              'The Google Calendar event was updated and the proposal is Accepted, but the patient confirmation email failed to send. Do not repeat the Calendar update blindly.',
+            warning: errorMsg || 'Patient confirmation email failed to send.',
+          },
+        };
+      }
+
+      if (!response.ok || (parsed && parsed.ok === false)) {
+        return {
+          statusCode: 502,
+          body: {
+            ok: false,
+            configured: true,
+            code: 'N8N_UNAVAILABLE' as const,
+            executionId,
+            httpStatus: response.status,
+            proposalId: input.proposalId,
+            status: 'accepted' as TimeProposalStatus,
+            calendarUpdated: true,
+            emailSent: true,
+            error: errorMsg,
+          },
+        };
+      }
+
+      return {
+        statusCode: 200,
+        body: {
+          ok: true,
+          configured: true,
+          partialSuccess: false,
+          executionId,
+          httpStatus: response.status,
+          proposalId: input.proposalId,
+          status: 'accepted' as TimeProposalStatus,
+          calendarUpdated: true,
+          emailSent: true,
+          message:
+            'Proposed time accepted. The existing Google Calendar event was updated and a confirmation email was sent.',
+        },
+      };
+    }
+
+    // Reject path: never modify the original Google Calendar event.
+    if (!response.ok || (parsed && parsed.ok === false)) {
+      const wasRejected = reportedStatus === 'rejected';
+      return {
+        statusCode: wasRejected ? 200 : 502,
+        body: {
+          ok: wasRejected,
+          configured: true,
+          partialSuccess: wasRejected && !emailSent,
+          code: wasRejected && !emailSent ? ('EMAIL_FAILED' as const) : ('N8N_UNAVAILABLE' as const),
+          executionId,
+          httpStatus: response.status,
+          proposalId: input.proposalId,
+          status: wasRejected ? ('rejected' as TimeProposalStatus) : ('pending' as TimeProposalStatus),
+          calendarUpdated: false,
+          emailSent,
+          ...(wasRejected
+            ? {
+                message:
+                  'Proposal marked Rejected without changing the original Calendar event, but the patient email failed to send.',
+                warning: errorMsg || 'Patient notification email failed to send.',
+              }
+            : {
+                error: errorMsg || 'Unable to reject the proposal right now.',
+              }),
+        },
+      };
+    }
+
+    if (!emailSent) {
+      return {
+        statusCode: 200,
+        body: {
+          ok: true,
+          configured: true,
+          partialSuccess: true,
+          code: 'EMAIL_FAILED' as const,
+          executionId,
+          httpStatus: response.status,
+          proposalId: input.proposalId,
+          status: 'rejected' as TimeProposalStatus,
+          calendarUpdated: false,
+          emailSent: false,
+          message:
+            'Proposal rejected and original Google Calendar event left unchanged, but the patient notification email failed to send.',
+          warning: errorMsg || 'Patient notification email failed to send.',
+        },
+      };
+    }
+
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        configured: true,
+        partialSuccess: false,
+        executionId,
+        httpStatus: response.status,
+        proposalId: input.proposalId,
+        status: 'rejected' as TimeProposalStatus,
+        calendarUpdated: false,
+        emailSent: true,
+        message:
+          'Proposal rejected. The original Google Calendar event was left unchanged and the patient was notified.',
+      },
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    const timedOut = err instanceof Error && err.name === 'AbortError';
+    return {
+      statusCode: 502,
+      body: {
+        ok: false,
+        configured: true,
+        code: 'N8N_UNAVAILABLE' as const,
+        executionId,
+        proposalId: input.proposalId,
+        status: 'pending' as TimeProposalStatus,
+        calendarUpdated: false,
+        emailSent: false,
+        error: timedOut
+          ? 'Timed out waiting for the n8n decision workflow. Refresh the proposals list before retrying to avoid duplicate updates.'
+          : 'Unable to reach the n8n decision workflow.',
+      },
+    };
+  } finally {
+    inFlightDecisions.delete(input.proposalId);
+  }
+}

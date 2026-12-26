@@ -32,6 +32,7 @@ export type NavSection =
   | 'doctors'
   | 'leads'
   | 'appointments'
+  | 'time-proposals'
   | 'conversations'
   | 'followups'
   | 'calendar'
@@ -322,6 +323,9 @@ export interface IntegrationStatus {
     responseMessage: string;
     receivedAt: string;
   }>;
+  n8nProposalListConfigured?: boolean;
+  n8nProposalDecisionConfigured?: boolean;
+  n8nProposalApiTokenConfigured?: boolean;
 }
 
 export interface AvailabilityResponse {
@@ -408,3 +412,67 @@ export interface N8nLeadIntakeResponse {
   rawResponse?: unknown;
   duplicate?: boolean;
 }
+
+export type TimeProposalStatus = 'pending' | 'accepted' | 'rejected' | 'needs_review';
+export type TimeProposalDecision = 'accept' | 'reject';
+
+export type TimeProposalErrorCode =
+  | 'NOT_CONFIGURED'
+  | 'INVALID_CONFIG'
+  | 'INVALID_REQUEST'
+  | 'UNAUTHORIZED'
+  | 'ALREADY_PROCESSED'
+  | 'ALREADY_PROCESSING'
+  | 'CALENDAR_UPDATE_FAILED'
+  | 'EMAIL_FAILED'
+  | 'N8N_UNAVAILABLE';
+
+export interface TimeProposalRecord {
+  id: string;
+  leadId: string;
+  customerName: string;
+  customerEmail: string;
+  phone: string;
+  service: string;
+  originalStart: string;
+  originalEnd: string;
+  proposedStart: string;
+  proposedEnd: string;
+  timeZone: string;
+  receivedAt: string;
+  notes: string;
+  calendarEventId: string;
+  calendarEventUrl: string;
+  status: TimeProposalStatus;
+  parseStatus: string;
+  parseNote: string;
+  decidedAt: string;
+  decidedBy: string;
+}
+
+export interface TimeProposalsListResponse {
+  ok: boolean;
+  configured: boolean;
+  code?: TimeProposalErrorCode;
+  executionId?: string;
+  httpStatus?: number;
+  proposals: TimeProposalRecord[];
+  error?: string;
+}
+
+export interface TimeProposalDecisionResponse {
+  ok: boolean;
+  configured: boolean;
+  partialSuccess?: boolean;
+  code?: TimeProposalErrorCode;
+  executionId?: string;
+  httpStatus?: number;
+  proposalId?: string;
+  status?: TimeProposalStatus;
+  calendarUpdated: boolean;
+  emailSent: boolean;
+  message?: string;
+  warning?: string;
+  error?: string;
+}
+

@@ -5,6 +5,7 @@ import {
   Stethoscope,
   Users,
   CalendarCheck,
+  CalendarClock,
   MessageSquare,
   Repeat,
   Calendar,
@@ -80,6 +81,7 @@ import { DoctorDashboardView } from './components/views/DoctorDashboardView';
 import { DoctorPortalView } from './components/views/DoctorPortalView';
 import { LeadsView } from './components/views/LeadsView';
 import { AppointmentsView } from './components/views/AppointmentsView';
+import { TimeProposalsView } from './components/views/TimeProposalsView';
 import { ConversationsView } from './components/views/ConversationsView';
 import { FollowupsView } from './components/views/FollowupsView';
 import { CalendarView } from './components/views/CalendarView';
@@ -106,6 +108,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof LayoutDashb
   { id: 'doctors', label: 'Doctor Dashboard', icon: Stethoscope },
   { id: 'leads', label: 'Leads', icon: Users },
   { id: 'appointments', label: 'Appointments', icon: CalendarCheck },
+  { id: 'time-proposals', label: 'Time Proposals', icon: CalendarClock },
   { id: 'conversations', label: 'AI Conversations', icon: MessageSquare },
   { id: 'followups', label: 'Follow-ups', icon: Repeat },
   { id: 'calendar', label: 'Calendar', icon: Calendar },
@@ -193,6 +196,7 @@ function AppShell() {
   const [doctorDashboardTab, setDoctorDashboardTab] = useState<
     'appointments' | 'leads' | 'messages' | 'schedules'
   >('appointments');
+  const [pendingProposalCount, setPendingProposalCount] = useState(0);
   const [openDoctorMessagesSignal, setOpenDoctorMessagesSignal] = useState(0);
   const seenDoctorMsgIdsRef = useRef<Set<string> | null>(null);
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
@@ -1175,7 +1179,7 @@ function AppShell() {
       </div>
 
       <nav className="flex-1 overflow-y-auto py-4 px-2.5 space-y-1">
-        {NAV_ITEMS.map((item) => {
+        {NAV_ITEMS.filter((item) => item.id !== 'time-proposals' || userRole === 'admin').map((item) => {
           const Icon = item.icon;
           const active = section === item.id;
           return (
@@ -1200,6 +1204,11 @@ function AppShell() {
                   {item.id === 'doctors' && unreadDoctorMessageCount > 0 ? (
                     <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-400 text-slate-950 rounded-md tabular-nums shrink-0">
                       {unreadDoctorMessageCount}
+                    </span>
+                  ) : null}
+                  {item.id === 'time-proposals' && pendingProposalCount > 0 ? (
+                    <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-amber-400 text-slate-950 rounded-md tabular-nums shrink-0">
+                      {pendingProposalCount}
                     </span>
                   ) : null}
                 </span>
@@ -1370,6 +1379,14 @@ function AppShell() {
               userRole={userRole}
               calendarConnected={Boolean(integrationStatus?.calendarBookConfigured)}
               onRefresh={refreshAllData}
+              onToast={pushToast}
+            />
+          ) : null}
+
+          {section === 'time-proposals' ? (
+            <TimeProposalsView
+              userRole={userRole}
+              onPendingCountChange={setPendingProposalCount}
               onToast={pushToast}
             />
           ) : null}
