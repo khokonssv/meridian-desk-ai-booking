@@ -466,6 +466,16 @@ export interface TimeProposalRecord {
   decidedBy: string;
 }
 
+export interface TimeProposalDiagnostics {
+  n8nSucceeded: boolean;
+  httpStatus: number;
+  wrapperType: string;
+  receivedCount: number;
+  normalizedCount: number;
+  filteredCount: number;
+  filteredReasons: Record<string, number>;
+}
+
 export interface TimeProposalsListResponse {
   ok: boolean;
   configured: boolean;
@@ -473,6 +483,7 @@ export interface TimeProposalsListResponse {
   executionId?: string;
   httpStatus?: number;
   proposals: TimeProposalRecord[];
+  diagnostics?: TimeProposalDiagnostics;
   error?: string;
 }
 

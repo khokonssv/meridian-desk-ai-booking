@@ -38,6 +38,16 @@ export interface NormalizedTimeProposal {
   decidedBy: string;
 }
 
+export interface TimeProposalDiagnostics {
+  n8nSucceeded: boolean;
+  httpStatus: number;
+  wrapperType: string;
+  receivedCount: number;
+  normalizedCount: number;
+  filteredCount: number;
+  filteredReasons: Record<string, number>;
+}
+
 export const proposalIdParamSchema = z
   .string()
   .trim()
@@ -179,39 +189,285 @@ function normalizeStatus(rawStatus: unknown, parseStatus: string): TimeProposalS
   return 'pending';
 }
 
-function extractProposalRows(parsed: unknown): unknown[] {
-  if (Array.isArray(parsed)) return parsed;
-  if (!parsed || typeof parsed !== 'object') return [];
-  const obj = parsed as Record<string, unknown>;
+const COLLECTION_KEYS = ['proposals', 'rows', 'items', 'results', 'data'] as const;
+const ENVELOPE_KEYS = ['body', 'data', 'json'] as const;
+const PROPOSAL_STATUS_VALUES = new Set([
+  'pending',
+  'accepted',
+  'approved',
+  'rejected',
+  'declined',
+  'needs_review',
+  'review',
+  'manual_review',
+  'parse_error',
+]);
 
-  for (const key of ['proposals', 'rows', 'items', 'data', 'results', 'body']) {
-    const candidate = obj[key];
-    if (Array.isArray(candidate)) return candidate;
-    if (candidate && typeof candidate === 'object') {
-      const nested = candidate as Record<string, unknown>;
-      for (const nestedKey of ['proposals', 'rows', 'items', 'data', 'results']) {
-        if (Array.isArray(nested[nestedKey])) {
-          return nested[nestedKey] as unknown[];
+function hasDirectRecordId(obj: Record<string, unknown>): boolean {
+  return (
+    cleanId(obj.id ?? obj.proposalId ?? obj.proposal_id ?? obj.rowId ?? obj.row_id).length > 0
+  );
+}
+
+function looksLikeProposalRecord(obj: Record<string, unknown>): boolean {
+  if (!hasDirectRecordId(obj)) return false;
+
+  const rawStatus = cleanString(obj.status).toLowerCase().replace(/[\s-]+/g, '_');
+  if (rawStatus && PROPOSAL_STATUS_VALUES.has(rawStatus)) return true;
+
+  return Boolean(
+    obj.proposedStart !== undefined ||
+      obj.proposedStartAt !== undefined ||
+      obj.proposed_start !== undefined ||
+      obj.proposed_start_at !== undefined ||
+      obj.originalStart !== undefined ||
+      obj.originalStartAt !== undefined ||
+      obj.original_start !== undefined ||
+      obj.original_start_at !== undefined ||
+      obj.customerName !== undefined ||
+      obj.customer_name !== undefined ||
+      obj.patientName !== undefined ||
+      obj.patient_name !== undefined ||
+      obj.customerEmail !== undefined ||
+      obj.customer_email !== undefined ||
+      obj.patientEmail !== undefined ||
+      obj.patient_email !== undefined ||
+      obj.leadId !== undefined ||
+      obj.lead_id !== undefined ||
+      obj.calendarEventId !== undefined ||
+      obj.calendar_event_id !== undefined ||
+      obj.subjectProposedStart !== undefined ||
+      obj.bodyProposedStart !== undefined ||
+      obj.calendarProposedStart !== undefined ||
+      obj.hasDateConflict !== undefined,
+  );
+}
+
+interface ExtractedProposalEnvelope {
+  rows: unknown[];
+  wrapperType: string;
+  explicitOkFalse: boolean;
+  envelopeError: string;
+  unrecognized: boolean;
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function unwrapSingleEnvelope(
+  node: unknown,
+  path: string,
+  depth: number,
+  seen: WeakSet<object>,
+): ExtractedProposalEnvelope | null {
+  if (depth > 4 || node === null || node === undefined) return null;
+
+  if (Array.isArray(node)) {
+    // Check for array-wrapped envelopes returned by n8n "All Incoming Items", e.g.:
+    // [{ ok: true, proposals: [...] }] or [{ json: { ok: true, proposals: [...] } }]
+    if (node.length === 0) {
+      return {
+        rows: [],
+        wrapperType: path ? `${path}.array_empty` : 'array.empty',
+        explicitOkFalse: false,
+        envelopeError: '',
+        unrecognized: false,
+      };
+    }
+
+    const allEnvelopesWithoutId = node.every((item) => {
+      if (!isObjectRecord(item)) return false;
+      const target = isObjectRecord(item.json) ? item.json : item;
+      if (hasDirectRecordId(target)) return false;
+      return (
+        COLLECTION_KEYS.some((k) => Array.isArray(target[k])) ||
+        ENVELOPE_KEYS.some((k) => isObjectRecord(target[k])) ||
+        target.ok === false
+      );
+    });
+
+    if (allEnvelopesWithoutId) {
+      const mergedRows: unknown[] = [];
+      let wrapperLabel = '';
+      let explicitOkFalse = false;
+      let envelopeError = '';
+
+      for (const item of node) {
+        if (!isObjectRecord(item) || seen.has(item)) continue;
+        const hasJsonWrapper = isObjectRecord(item.json);
+        if (hasJsonWrapper) {
+          seen.add(item);
         }
+        const itemPath = hasJsonWrapper
+          ? path
+            ? `${path}.array.json`
+            : 'array.json'
+          : path
+            ? `${path}.array`
+            : 'array';
+        const inner = hasJsonWrapper ? item.json : item;
+        const sub = unwrapSingleEnvelope(inner, itemPath, depth + 1, seen);
+        if (sub && !sub.unrecognized) {
+          if (!wrapperLabel) wrapperLabel = sub.wrapperType;
+          if (sub.explicitOkFalse) {
+            explicitOkFalse = true;
+            if (!envelopeError && sub.envelopeError) envelopeError = sub.envelopeError;
+          }
+          mergedRows.push(...sub.rows);
+        }
+      }
+
+      if (wrapperLabel || explicitOkFalse) {
+        return {
+          rows: mergedRows,
+          wrapperType: wrapperLabel || (path ? `${path}.array_envelope` : 'array.envelope'),
+          explicitOkFalse,
+          envelopeError,
+          unrecognized: false,
+        };
+      }
+    }
+
+    const hasJsonItems = node.some((item) => isObjectRecord(item) && isObjectRecord(item.json));
+    return {
+      rows: node,
+      wrapperType: path
+        ? `${path}.${hasJsonItems ? 'array_json_items' : 'array'}`
+        : hasJsonItems
+          ? 'array.json_items'
+          : 'array.direct',
+      explicitOkFalse: false,
+      envelopeError: '',
+      unrecognized: false,
+    };
+  }
+
+  if (!isObjectRecord(node)) return null;
+  if (seen.has(node)) return null;
+  seen.add(node);
+
+  const explicitOkFalse = node.ok === false;
+  const envelopeError = explicitOkFalse
+    ? (typeof node.error === 'string' && node.error.trim()) ||
+      (typeof node.message === 'string' && node.message.trim()) ||
+      ''
+    : '';
+
+  // 1. Prefer explicit collection arrays on the current object (e.g. { ok: true, proposals: [...] }).
+  for (const key of COLLECTION_KEYS) {
+    const candidate = node[key];
+    if (Array.isArray(candidate)) {
+      return {
+        rows: candidate,
+        wrapperType: path ? `${path}.${key}` : `object.${key}`,
+        explicitOkFalse,
+        envelopeError,
+        unrecognized: false,
+      };
+    }
+  }
+
+  // 2. Unwrap known object wrappers with bounded depth (e.g. { body: { ok: true, proposals: [...] } },
+  //    { data: { ok: true, proposals: [...] } }, { json: { ... } }).
+  for (const key of ENVELOPE_KEYS) {
+    const candidate = node[key];
+    if (isObjectRecord(candidate) || Array.isArray(candidate)) {
+      const nextPath = path ? `${path}.${key}` : `object.${key}`;
+      const sub = unwrapSingleEnvelope(candidate, nextPath, depth + 1, seen);
+      if (sub && !sub.unrecognized) {
+        return {
+          rows: sub.rows,
+          wrapperType: sub.wrapperType,
+          explicitOkFalse: explicitOkFalse || sub.explicitOkFalse,
+          envelopeError: envelopeError || sub.envelopeError,
+          unrecognized: false,
+        };
       }
     }
   }
 
-  // Handle a single Data Table row object returned directly.
-  const hasDirectId =
-    obj.id !== undefined ||
-    obj.proposalId !== undefined ||
-    obj.proposal_id !== undefined ||
-    obj.rowId !== undefined ||
-    obj.row_id !== undefined;
-  if (hasDirectId) {
-    return [obj];
+  if (explicitOkFalse) {
+    return {
+      rows: [],
+      wrapperType: path ? `${path}.error` : 'object.error',
+      explicitOkFalse: true,
+      envelopeError,
+      unrecognized: false,
+    };
   }
-  return [];
+
+  // 3. Single-row object fallback ONLY when it resembles a real proposal record (never arbitrary metadata).
+  if (looksLikeProposalRecord(node)) {
+    return {
+      rows: [node],
+      wrapperType: path ? `${path}.single_proposal` : 'object.single_proposal',
+      explicitOkFalse: false,
+      envelopeError: '',
+      unrecognized: false,
+    };
+  }
+
+  return {
+    rows: [],
+    wrapperType: path ? `${path}.unrecognized` : 'object.unrecognized',
+    explicitOkFalse: false,
+    envelopeError: '',
+    unrecognized: true,
+  };
 }
 
-export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
-  if (!raw || typeof raw !== 'object') return null;
+function extractProposalEnvelope(parsed: unknown): ExtractedProposalEnvelope {
+  if (parsed === null || parsed === undefined) {
+    return {
+      rows: [],
+      wrapperType: 'empty',
+      explicitOkFalse: false,
+      envelopeError: '',
+      unrecognized: false,
+    };
+  }
+  const seen = new WeakSet<object>();
+  const result = unwrapSingleEnvelope(parsed, '', 0, seen);
+  if (result) return result;
+  return {
+    rows: [],
+    wrapperType: typeof parsed,
+    explicitOkFalse: false,
+    envelopeError: '',
+    unrecognized: true,
+  };
+}
+
+function parseJsonSafely(rawText: string): { value: unknown; parseError: boolean; doubleEncoded: boolean } {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { value: null, parseError: false, doubleEncoded: false };
+  try {
+    const first: unknown = JSON.parse(trimmed);
+    if (typeof first === 'string') {
+      const inner = first.trim();
+      if (inner.startsWith('{') || inner.startsWith('[')) {
+        try {
+          return { value: JSON.parse(inner), parseError: false, doubleEncoded: true };
+        } catch {
+          return { value: first, parseError: true, doubleEncoded: false };
+        }
+      }
+      return { value: first, parseError: false, doubleEncoded: false };
+    }
+    return { value: first, parseError: false, doubleEncoded: false };
+  } catch {
+    return { value: null, parseError: true, doubleEncoded: false };
+  }
+}
+
+export function normalizeProposalWithReason(raw: unknown): {
+  proposal: NormalizedTimeProposal | null;
+  filteredReason?: 'not_object' | 'missing_id';
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { proposal: null, filteredReason: 'not_object' };
+  }
   const wrapper = raw as Record<string, unknown>;
   // Unwrap standard n8n item wrapper ({ json: { ... } }) if returned directly by a Data Table node.
   const rec =
@@ -219,7 +475,9 @@ export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
       ? (wrapper.json as Record<string, unknown>)
       : wrapper;
   const id = cleanId(rec.id ?? rec.proposalId ?? rec.proposal_id ?? rec.rowId ?? rec.row_id);
-  if (!id) return null;
+  if (!id) {
+    return { proposal: null, filteredReason: 'missing_id' };
+  }
 
   const parseStatus = cleanString(rec.parseStatus ?? rec.parse_status) || 'ready';
   const proposedStart = cleanString(
@@ -315,69 +573,75 @@ export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
   }
 
   return {
-    id,
-    leadId: cleanId(rec.leadId ?? rec.lead_id),
-    customerName:
-      cleanString(
-        rec.customerName ??
-          rec.customer_name ??
-          rec.patientName ??
-          rec.patient_name ??
-          rec.fullName ??
-          rec.full_name,
-      ) || 'Unknown Patient',
-    customerEmail: cleanString(
-      rec.customerEmail ?? rec.customer_email ?? rec.patientEmail ?? rec.patient_email ?? rec.email,
-    ),
-    phone: cleanString(
-      rec.phone ?? rec.customerPhone ?? rec.customer_phone ?? rec.patientPhone ?? rec.patient_phone,
-    ),
-    service: cleanString(rec.service ?? rec.treatment),
-    originalStart: cleanString(
-      rec.originalStart ?? rec.originalStartAt ?? rec.original_start ?? rec.original_start_at,
-    ),
-    originalEnd: cleanString(
-      rec.originalEnd ?? rec.originalEndAt ?? rec.original_end ?? rec.original_end_at,
-    ),
-    proposedStart,
-    proposedEnd,
-    timeZone: cleanString(rec.timeZone ?? rec.timezone ?? rec.time_zone) || 'UTC',
-    receivedAt: cleanString(
-      rec.receivedAt ??
-        rec.received_at ??
-        rec.proposalReceivedAt ??
-        rec.proposal_received_at ??
-        rec.createdAt ??
-        rec.created_at,
-    ),
-    notes: cleanString(rec.notes ?? rec.patientNotes ?? rec.patient_notes ?? rec.message),
-    calendarId,
-    calendarIdValid,
-    calendarIdError,
-    calendarEventId,
-    calendarEventIdValid,
-    calendarEventUrl: sanitizeSafeUrl(
-      rec.calendarEventUrl ??
-        rec.calendar_event_url ??
-        rec.eventUrl ??
-        rec.event_url ??
-        rec.htmlLink,
-    ),
-    hasDateConflict,
-    dateConflictNote,
-    subjectProposedStart,
-    bodyProposedStart,
-    calendarProposedStart,
-    status,
-    parseStatus,
-    parseNote: notesList.join(' '),
-    failedNode: cleanString(rec.failedNode ?? rec.failed_node),
-    googleApiError: cleanString(
-      rec.googleApiError ?? rec.google_api_error ?? rec.errorDetails ?? rec.error_details ?? rec.lastError ?? rec.last_error,
-    ),
-    decidedAt: cleanString(rec.decidedAt ?? rec.decided_at ?? rec.updatedAt ?? rec.updated_at),
-    decidedBy: cleanString(rec.decidedBy ?? rec.decided_by),
+    proposal: {
+      id,
+      leadId: cleanId(rec.leadId ?? rec.lead_id),
+      customerName:
+        cleanString(
+          rec.customerName ??
+            rec.customer_name ??
+            rec.patientName ??
+            rec.patient_name ??
+            rec.fullName ??
+            rec.full_name,
+        ) || 'Unknown Patient',
+      customerEmail: cleanString(
+        rec.customerEmail ?? rec.customer_email ?? rec.patientEmail ?? rec.patient_email ?? rec.email,
+      ),
+      phone: cleanString(
+        rec.phone ?? rec.customerPhone ?? rec.customer_phone ?? rec.patientPhone ?? rec.patient_phone,
+      ),
+      service: cleanString(rec.service ?? rec.treatment),
+      originalStart: cleanString(
+        rec.originalStart ?? rec.originalStartAt ?? rec.original_start ?? rec.original_start_at,
+      ),
+      originalEnd: cleanString(
+        rec.originalEnd ?? rec.originalEndAt ?? rec.original_end ?? rec.original_end_at,
+      ),
+      proposedStart,
+      proposedEnd,
+      timeZone: cleanString(rec.timeZone ?? rec.timezone ?? rec.time_zone) || 'UTC',
+      receivedAt: cleanString(
+        rec.receivedAt ??
+          rec.received_at ??
+          rec.proposalReceivedAt ??
+          rec.proposal_received_at ??
+          rec.createdAt ??
+          rec.created_at,
+      ),
+      notes: cleanString(rec.notes ?? rec.patientNotes ?? rec.patient_notes ?? rec.message),
+      calendarId,
+      calendarIdValid,
+      calendarIdError,
+      calendarEventId,
+      calendarEventIdValid,
+      calendarEventUrl: sanitizeSafeUrl(
+        rec.calendarEventUrl ??
+          rec.calendar_event_url ??
+          rec.eventUrl ??
+          rec.event_url ??
+          rec.htmlLink,
+      ),
+      hasDateConflict,
+      dateConflictNote,
+      subjectProposedStart,
+      bodyProposedStart,
+      calendarProposedStart,
+      status,
+      parseStatus,
+      parseNote: notesList.join(' '),
+      failedNode: cleanString(rec.failedNode ?? rec.failed_node),
+      googleApiError: cleanString(
+        rec.googleApiError ?? rec.google_api_error ?? rec.errorDetails ?? rec.error_details ?? rec.lastError ?? rec.last_error,
+      ),
+      decidedAt: cleanString(rec.decidedAt ?? rec.decided_at ?? rec.updatedAt ?? rec.updated_at),
+      decidedBy: cleanString(rec.decidedBy ?? rec.decided_by),
+    },
   };
+}
+
+export function normalizeProposal(raw: unknown): NormalizedTimeProposal | null {
+  return normalizeProposalWithReason(raw).proposal;
 }
 
 function extractErrorMessage(parsed: Record<string, unknown> | null, rawText: string, status: number): string {
@@ -442,21 +706,27 @@ export async function listTimeProposals() {
     clearTimeout(timer);
 
     const rawText = await response.text();
-    let rawJson: unknown = null;
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      rawJson = rawText ? JSON.parse(rawText) : null;
-      if (rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
-        parsed = rawJson as Record<string, unknown>;
-      } else if (Array.isArray(rawJson)) {
-        parsed = { ok: true, proposals: rawJson };
-      }
-    } catch {
-      rawJson = null;
-      parsed = null;
-    }
+    const jsonResult = parseJsonSafely(rawText);
+    const rawJson = jsonResult.value;
+    const parsed = isObjectRecord(rawJson) ? rawJson : null;
+    const envelope = extractProposalEnvelope(rawJson);
+    const wrapperType = jsonResult.parseError
+      ? 'invalid_json'
+      : jsonResult.doubleEncoded
+        ? `double_json.${envelope.wrapperType}`
+        : envelope.wrapperType;
 
     if (response.status === 401 || response.status === 403) {
+      const diagnostics: TimeProposalDiagnostics = {
+        n8nSucceeded: false,
+        httpStatus: response.status,
+        wrapperType,
+        receivedCount: 0,
+        normalizedCount: 0,
+        filteredCount: 0,
+        filteredReasons: {},
+      };
+      console.warn('[time-proposals] list unauthorized', diagnostics);
       return {
         statusCode: 502,
         body: {
@@ -466,12 +736,23 @@ export async function listTimeProposals() {
           executionId,
           httpStatus: response.status,
           proposals: [] as NormalizedTimeProposal[],
+          diagnostics,
           error: 'n8n rejected the proposal API credentials. Verify N8N_PROPOSAL_API_TOKEN on the server.',
         },
       };
     }
 
-    if (!response.ok || (parsed && parsed.ok === false)) {
+    if (!response.ok || envelope.explicitOkFalse || (parsed && parsed.ok === false)) {
+      const diagnostics: TimeProposalDiagnostics = {
+        n8nSucceeded: false,
+        httpStatus: response.status,
+        wrapperType,
+        receivedCount: 0,
+        normalizedCount: 0,
+        filteredCount: 0,
+        filteredReasons: {},
+      };
+      console.warn('[time-proposals] list upstream error', diagnostics);
       return {
         statusCode: 502,
         body: {
@@ -481,15 +762,72 @@ export async function listTimeProposals() {
           executionId,
           httpStatus: response.status,
           proposals: [] as NormalizedTimeProposal[],
-          error: extractErrorMessage(parsed, rawText, response.status),
+          diagnostics,
+          error: envelope.envelopeError || extractErrorMessage(parsed, rawText, response.status),
         },
       };
     }
 
-    const rawList = extractProposalRows(rawJson);
-    const proposals = rawList
-      .map(normalizeProposal)
-      .filter((item): item is NormalizedTimeProposal => item !== null);
+    if (jsonResult.parseError) {
+      const diagnostics: TimeProposalDiagnostics = {
+        n8nSucceeded: false,
+        httpStatus: response.status,
+        wrapperType: 'invalid_json',
+        receivedCount: 0,
+        normalizedCount: 0,
+        filteredCount: 0,
+        filteredReasons: {},
+      };
+      console.warn('[time-proposals] list invalid json', diagnostics);
+      return {
+        statusCode: 502,
+        body: {
+          ok: false,
+          configured: true,
+          code: 'N8N_UNAVAILABLE' as const,
+          executionId,
+          httpStatus: response.status,
+          proposals: [] as NormalizedTimeProposal[],
+          diagnostics,
+          error: 'n8n returned a non-JSON response while listing proposals.',
+        },
+      };
+    }
+
+    const filteredReasons: Record<string, number> = {};
+    const proposals: NormalizedTimeProposal[] = [];
+    let filteredCount = 0;
+
+    for (const rawRow of envelope.rows) {
+      const { proposal, filteredReason } = normalizeProposalWithReason(rawRow);
+      if (proposal) {
+        proposals.push(proposal);
+      } else {
+        filteredCount += 1;
+        const key = filteredReason || 'unknown';
+        filteredReasons[key] = (filteredReasons[key] || 0) + 1;
+      }
+    }
+
+    if (envelope.unrecognized) {
+      filteredReasons.unrecognized_wrapper = 1;
+    }
+
+    const diagnostics: TimeProposalDiagnostics = {
+      n8nSucceeded: true,
+      httpStatus: response.status,
+      wrapperType,
+      receivedCount: envelope.rows.length,
+      normalizedCount: proposals.length,
+      filteredCount,
+      filteredReasons,
+    };
+
+    if (filteredCount > 0 || envelope.unrecognized) {
+      console.warn('[time-proposals] list completed with filtered/unrecognized data', diagnostics);
+    } else {
+      console.info('[time-proposals] list ok', diagnostics);
+    }
 
     return {
       statusCode: 200,
@@ -499,11 +837,22 @@ export async function listTimeProposals() {
         executionId,
         httpStatus: response.status,
         proposals,
+        diagnostics,
       },
     };
   } catch (err) {
     clearTimeout(timer);
     const timedOut = err instanceof Error && err.name === 'AbortError';
+    const diagnostics: TimeProposalDiagnostics = {
+      n8nSucceeded: false,
+      httpStatus: 0,
+      wrapperType: timedOut ? 'timeout' : 'network_error',
+      receivedCount: 0,
+      normalizedCount: 0,
+      filteredCount: 0,
+      filteredReasons: {},
+    };
+    console.warn('[time-proposals] list failed', diagnostics);
     return {
       statusCode: 502,
       body: {
@@ -512,6 +861,7 @@ export async function listTimeProposals() {
         code: 'N8N_UNAVAILABLE' as const,
         executionId,
         proposals: [] as NormalizedTimeProposal[],
+        diagnostics,
         error: timedOut
           ? 'Timed out while loading proposals from n8n.'
           : 'Unable to reach the n8n proposals endpoint.',

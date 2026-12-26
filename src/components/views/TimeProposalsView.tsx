@@ -128,6 +128,7 @@ export function TimeProposalsView({
 }: Props) {
   const [proposals, setProposals] = useState<TimeProposalRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [configured, setConfigured] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [loadErrorCode, setLoadErrorCode] = useState<TimeProposalErrorCode | ''>('');
@@ -146,23 +147,43 @@ export function TimeProposalsView({
   } | null>(null);
 
   const submittingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
 
   const isAdmin = userRole === 'admin';
 
-  const loadProposals = useCallback(async () => {
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const loadProposals = useCallback(async (options?: { background?: boolean }) => {
+    const requestId = ++requestIdRef.current;
+
     if (!isAdmin) {
+      if (!isMountedRef.current || requestId !== requestIdRef.current) return;
       setLoading(false);
+      setRefreshing(false);
       setLoadError('Only verified administrators can view and manage appointment time proposals.');
       setLoadErrorCode('UNAUTHORIZED');
       return;
     }
 
-    setLoading(true);
+    const isBackground = Boolean(options?.background && hasLoadedOnceRef.current);
+    if (isBackground) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setLoadError('');
     setLoadErrorCode('');
     try {
       const currentUser = auth.currentUser;
       if (!currentUser) {
+        if (!isMountedRef.current || requestId !== requestIdRef.current) return;
         setLoadError('Please sign in with an administrator account to load proposals.');
         setLoadErrorCode('UNAUTHORIZED');
         setProposals([]);
@@ -172,6 +193,8 @@ export function TimeProposalsView({
 
       const idToken = await currentUser.getIdToken();
       const res = await fetchAdminTimeProposals(idToken);
+      if (!isMountedRef.current || requestId !== requestIdRef.current) return;
+
       setConfigured(res.configured !== false);
 
       if (!res.ok) {
@@ -188,12 +211,14 @@ export function TimeProposalsView({
       }
 
       const list = Array.isArray(res.proposals) ? res.proposals : [];
+      hasLoadedOnceRef.current = true;
       setProposals(list);
       const pendingCount = list.filter(
         (p) => p.status === 'pending' || p.status === 'needs_review',
       ).length;
       onPendingCountChange?.(pendingCount);
     } catch (err) {
+      if (!isMountedRef.current || requestId !== requestIdRef.current) return;
       setProposals([]);
       onPendingCountChange?.(0);
       setLoadErrorCode('N8N_UNAVAILABLE');
@@ -201,8 +226,11 @@ export function TimeProposalsView({
         err instanceof Error ? err.message : 'Failed to load appointment time proposals.',
       );
     } finally {
-      setLoading(false);
-      setLastRefreshedAt(new Date().toISOString());
+      if (isMountedRef.current && requestId === requestIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+        setLastRefreshedAt(new Date().toISOString());
+      }
     }
   }, [isAdmin, onPendingCountChange]);
 
@@ -215,7 +243,7 @@ export function TimeProposalsView({
     if (!isAdmin || !configured) return;
     const timer = window.setInterval(() => {
       if (submittingRef.current || confirmDecision) return;
-      void loadProposals();
+      void loadProposals({ background: true });
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [isAdmin, configured, confirmDecision, loadProposals]);
@@ -463,11 +491,11 @@ export function TimeProposalsView({
           ) : null}
           <button
             type="button"
-            onClick={() => void loadProposals()}
-            disabled={loading || submitting}
+            onClick={() => void loadProposals({ background: hasLoadedOnceRef.current })}
+            disabled={loading || refreshing || submitting}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading || refreshing ? 'animate-spin' : ''}`} />
             Refresh Proposals
           </button>
         </div>
@@ -627,18 +655,32 @@ export function TimeProposalsView({
           </button>
         </div>
       ) : filtered.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center space-y-2">
+        <div className="bg-white border border-slate-200 rounded-xl p-12 text-center space-y-3">
           <CalendarClock className="w-7 h-7 text-slate-400 mx-auto" />
-          <p className="text-sm font-medium text-slate-800">
-            {proposals.length === 0
-              ? 'No appointment time proposals yet'
-              : 'No proposals match your filter'}
-          </p>
-          <p className="text-xs text-slate-500 max-w-md mx-auto">
-            {proposals.length === 0
-              ? 'When a patient proposes a new time on a Google Calendar invite and n8n records it, the request will appear here for review.'
-              : 'Try switching status filters or clearing your search query.'}
-          </p>
+          <div className="space-y-1">
+            <p className="text-sm font-medium text-slate-800">
+              {proposals.length === 0
+                ? 'No appointment time proposals yet'
+                : 'No proposals match your filter'}
+            </p>
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              {proposals.length === 0
+                ? 'When a patient proposes a new time on a Google Calendar invite and n8n records it, the request will appear here for review.'
+                : 'Try switching status filters or clearing your search query.'}
+            </p>
+          </div>
+          {proposals.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter('all');
+                setSearch('');
+              }}
+              className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              Show All Proposals ({proposals.length})
+            </button>
+          ) : null}
         </div>
       ) : (
         <>
@@ -1055,7 +1097,12 @@ export function TimeProposalsView({
                   onClick={() => setConfirmDecision('accept')}
                   title={
                     !selectedCanAccept
-                      ? 'Proposed time needs verified start/end timestamps before accepting.'
+                      ? selected.hasDateConflict
+                        ? 'Cannot accept while proposed date sources conflict. Manual review required.'
+                        : selected.calendarIdValid === false ||
+                            selected.calendarEventIdValid === false
+                          ? 'Cannot accept until the Google Calendar ID and Event ID are valid.'
+                          : 'Proposed time needs verified start/end timestamps before accepting.'
                       : undefined
                   }
                   className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-lg hover:bg-[#103B3E] disabled:opacity-50 cursor-pointer"

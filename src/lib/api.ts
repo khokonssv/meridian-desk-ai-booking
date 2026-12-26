@@ -371,7 +371,24 @@ export async function fetchAdminTimeProposals(
     },
   });
 
-  const data = (await response.json().catch(() => ({}))) as Partial<TimeProposalsListResponse>;
+  const rawText = await response.text();
+  let parseFailed = false;
+  let data: Partial<TimeProposalsListResponse> = {};
+  if (rawText.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed as Partial<TimeProposalsListResponse>;
+      } else {
+        parseFailed = true;
+      }
+    } catch {
+      parseFailed = true;
+    }
+  } else {
+    parseFailed = true;
+  }
+
   if (response.status === 401 || response.status === 403) {
     return {
       ok: false,
@@ -379,6 +396,7 @@ export async function fetchAdminTimeProposals(
       code: 'UNAUTHORIZED',
       httpStatus: response.status,
       proposals: [],
+      diagnostics: data.diagnostics,
       error: data.error || 'Only verified administrators can view appointment time proposals.',
     };
   }
@@ -389,17 +407,25 @@ export async function fetchAdminTimeProposals(
       code: data.code || 'NOT_CONFIGURED',
       httpStatus: response.status,
       proposals: [],
+      diagnostics: data.diagnostics,
       error: data.error || 'Appointment Time Proposals integration is not configured yet.',
     };
   }
-  if (!response.ok || data.ok === false) {
+  if (!response.ok || parseFailed || data.ok === false || !Array.isArray(data.proposals)) {
     return {
       ok: false,
       configured: data.configured ?? true,
       code: data.code || 'N8N_UNAVAILABLE',
       httpStatus: response.status,
       proposals: [],
-      error: data.error || `Failed to load proposals (HTTP ${response.status}).`,
+      diagnostics: data.diagnostics,
+      error:
+        data.error ||
+        (parseFailed
+          ? `Server returned an invalid response while loading proposals (HTTP ${response.status}).`
+          : !Array.isArray(data.proposals)
+            ? 'Server response did not include a proposals array.'
+            : `Failed to load proposals (HTTP ${response.status}).`),
     };
   }
   return {
@@ -407,7 +433,8 @@ export async function fetchAdminTimeProposals(
     configured: true,
     executionId: data.executionId,
     httpStatus: data.httpStatus ?? response.status,
-    proposals: Array.isArray(data.proposals) ? data.proposals : [],
+    proposals: data.proposals,
+    diagnostics: data.diagnostics,
   };
 }
 
