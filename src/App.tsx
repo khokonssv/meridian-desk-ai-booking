@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { DEFAULT_BUSINESS_SETTINGS, DEFAULT_PUBLIC_SETTINGS } from './data/defaultConfig';
-import { fetchIntegrationStatus } from './lib/api';
+import { fetchAdminTimeProposals, fetchIntegrationStatus } from './lib/api';
 import {
   ensureUserProfile,
   getDoctorById,
@@ -197,6 +197,7 @@ function AppShell() {
     'appointments' | 'leads' | 'messages' | 'schedules'
   >('appointments');
   const [pendingProposalCount, setPendingProposalCount] = useState(0);
+  const seenProposalIdsRef = useRef<Set<string> | null>(null);
   const [openDoctorMessagesSignal, setOpenDoctorMessagesSignal] = useState(0);
   const seenDoctorMsgIdsRef = useRef<Set<string> | null>(null);
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
@@ -257,6 +258,49 @@ function AppShell() {
     void listActiveDoctors().then(setActiveDoctors).catch(() => {});
     void fetchIntegrationStatus().then(setIntegrationStatus).catch(() => {});
   }, []);
+
+  // Keep admin Time Proposals badge and new-proposal alerts live while viewing other dashboard tabs.
+  useEffect(() => {
+    if (!firebaseUser || userProfile?.role !== 'admin' || route !== '/admin' || section === 'time-proposals') {
+      return;
+    }
+    let cancelled = false;
+    const pollProposalsBadge = async () => {
+      try {
+        if (document.hidden) return;
+        const idToken = await firebaseUser.getIdToken();
+        const res = await fetchAdminTimeProposals(idToken);
+        if (cancelled || !res.ok) return;
+        const list = Array.isArray(res.proposals) ? res.proposals : [];
+        const activeCount = list.filter(
+          (p) => p.status === 'pending' || p.status === 'needs_review',
+        ).length;
+        setPendingProposalCount(activeCount);
+        const currentIds = new Set(list.map((p) => p.id));
+        if (seenProposalIdsRef.current !== null) {
+          const added = list.filter((p) => !seenProposalIdsRef.current!.has(p.id));
+          if (added.length > 0) {
+            pushToast(
+              'info',
+              'New appointment time proposal received.',
+              added.length === 1
+                ? `${added[0].customerName || 'A patient'} proposed a new time.`
+                : `${added.length} new appointment time proposals received.`,
+            );
+          }
+        }
+        seenProposalIdsRef.current = currentIds;
+      } catch {
+        // Silent background badge sync failure; TimeProposalsView surfaces full error states.
+      }
+    };
+    void pollProposalsBadge();
+    const timer = window.setInterval(() => void pollProposalsBadge(), 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [firebaseUser, userProfile?.role, route, section, pushToast]);
 
   useEffect(() => {
     if (route === '/book-appointment') {

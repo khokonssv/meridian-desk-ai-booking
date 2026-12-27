@@ -423,6 +423,7 @@ export type TimeProposalErrorCode =
   | 'NOT_CONFIGURED'
   | 'INVALID_CONFIG'
   | 'INVALID_REQUEST'
+  | 'NOT_FOUND'
   | 'UNAUTHORIZED'
   | 'ALREADY_PROCESSED'
   | 'ALREADY_PROCESSING'

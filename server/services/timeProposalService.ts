@@ -600,7 +600,7 @@ export function normalizeProposalWithReason(raw: unknown): {
       ),
       proposedStart,
       proposedEnd,
-      timeZone: cleanString(rec.timeZone ?? rec.timezone ?? rec.time_zone) || 'UTC',
+      timeZone: cleanString(rec.timeZone ?? rec.timezone ?? rec.time_zone) || 'Asia/Dhaka',
       receivedAt: cleanString(
         rec.receivedAt ??
           rec.received_at ??
@@ -795,19 +795,32 @@ export async function listTimeProposals() {
     }
 
     const filteredReasons: Record<string, number> = {};
-    const proposals: NormalizedTimeProposal[] = [];
+    const dedupedById = new Map<string, NormalizedTimeProposal>();
     let filteredCount = 0;
 
     for (const rawRow of envelope.rows) {
       const { proposal, filteredReason } = normalizeProposalWithReason(rawRow);
       if (proposal) {
-        proposals.push(proposal);
+        if (dedupedById.has(proposal.id)) {
+          filteredCount += 1;
+          filteredReasons.duplicate_id = (filteredReasons.duplicate_id || 0) + 1;
+          const prev = dedupedById.get(proposal.id)!;
+          const prevTs = new Date(prev.decidedAt || prev.receivedAt || 0).getTime() || 0;
+          const currTs = new Date(proposal.decidedAt || proposal.receivedAt || 0).getTime() || 0;
+          if (currTs >= prevTs) {
+            dedupedById.set(proposal.id, proposal);
+          }
+        } else {
+          dedupedById.set(proposal.id, proposal);
+        }
       } else {
         filteredCount += 1;
         const key = filteredReason || 'unknown';
         filteredReasons[key] = (filteredReasons[key] || 0) + 1;
       }
     }
+
+    const proposals = Array.from(dedupedById.values());
 
     if (envelope.unrecognized) {
       filteredReasons.unrecognized_wrapper = 1;
@@ -930,29 +943,47 @@ export async function submitTimeProposalDecision(input: {
     };
   }
 
-  // Before accepting, double-check the latest proposal row if the list webhook is configured
-  // so incomplete Calendar IDs, invalid Event IDs, or conflicting dates cannot reach Google Calendar.
-  if (input.decision === 'accept' && isProposalListConfigured()) {
+  // Before accepting or rejecting, verify the latest proposal row if the list webhook is configured
+  // so missing proposals, already-decided rows, incomplete Event/Calendar IDs, invalid timestamps,
+  // or conflicting dates can never mutate Google Calendar.
+  if (isProposalListConfigured()) {
     const freshList = await listTimeProposals();
     if (freshList.body.ok) {
       const target = freshList.body.proposals.find((p) => p.id === input.proposalId);
-      if (target) {
-        if (target.status === 'accepted' || target.status === 'rejected') {
-          return {
-            statusCode: 409,
-            body: {
-              ok: false,
-              configured: true,
-              code: 'ALREADY_PROCESSED' as const,
-              executionId,
-              proposalId: input.proposalId,
-              status: target.status,
-              calendarUpdated: target.status === 'accepted',
-              emailSent: false,
-              error: `This proposal has already been ${target.status}.`,
-            },
-          };
-        }
+      if (!target) {
+        return {
+          statusCode: 404,
+          body: {
+            ok: false,
+            configured: true,
+            code: 'NOT_FOUND' as const,
+            executionId,
+            proposalId: input.proposalId,
+            status: 'needs_review' as TimeProposalStatus,
+            calendarUpdated: false,
+            emailSent: false,
+            originalAppointmentPreserved: true,
+            error: 'Proposal record was not found. Refresh the proposals list and try again.',
+          },
+        };
+      }
+      if (target.status === 'accepted' || target.status === 'rejected') {
+        return {
+          statusCode: 409,
+          body: {
+            ok: false,
+            configured: true,
+            code: 'ALREADY_PROCESSED' as const,
+            executionId,
+            proposalId: input.proposalId,
+            status: target.status,
+            calendarUpdated: target.status === 'accepted',
+            emailSent: false,
+            error: `This proposal has already been ${target.status}.`,
+          },
+        };
+      }
+      if (input.decision === 'accept') {
         if (target.hasDateConflict) {
           return {
             statusCode: 422,
@@ -969,6 +1000,26 @@ export async function submitTimeProposalDecision(input: {
               error:
                 target.dateConflictNote ||
                 'Cannot accept automatically because the proposed date sources conflict. Manual review required.',
+            },
+          };
+        }
+        const propStartMs = target.proposedStart ? new Date(target.proposedStart).getTime() : NaN;
+        const propEndMs = target.proposedEnd ? new Date(target.proposedEnd).getTime() : NaN;
+        if (Number.isNaN(propStartMs) || Number.isNaN(propEndMs) || propEndMs <= propStartMs) {
+          return {
+            statusCode: 422,
+            body: {
+              ok: false,
+              configured: true,
+              code: 'INVALID_REQUEST' as const,
+              executionId,
+              proposalId: input.proposalId,
+              status: 'needs_review' as TimeProposalStatus,
+              calendarUpdated: false,
+              emailSent: false,
+              originalAppointmentPreserved: true,
+              error:
+                'Cannot accept without valid proposed start and end timestamps (end time must be after start time).',
             },
           };
         }
@@ -991,7 +1042,7 @@ export async function submitTimeProposalDecision(input: {
             },
           };
         }
-        if (target.calendarEventId && !target.calendarEventIdValid) {
+        if (!target.calendarEventId || !target.calendarEventIdValid) {
           return {
             statusCode: 422,
             body: {
@@ -1004,7 +1055,9 @@ export async function submitTimeProposalDecision(input: {
               calendarUpdated: false,
               emailSent: false,
               originalAppointmentPreserved: true,
-              error: `Cannot accept with an incomplete or invalid Google Calendar Event ID ("${target.calendarEventId}").`,
+              error: target.calendarEventId
+                ? `Cannot accept with an incomplete or invalid Google Calendar Event ID ("${target.calendarEventId}").`
+                : 'Cannot accept because the original Google Calendar Event ID is missing.',
             },
           };
         }
@@ -1015,6 +1068,7 @@ export async function submitTimeProposalDecision(input: {
   inFlightDecisions.add(input.proposalId);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 25_000);
+  const idempotencyKey = `prop_${input.proposalId}_${input.decision}`;
 
   try {
     const response = await fetch(decisionUrl, {
@@ -1025,6 +1079,7 @@ export async function submitTimeProposalDecision(input: {
         decision: input.decision,
         decidedByEmail: input.decidedByEmail,
         decidedAt: new Date().toISOString(),
+        idempotencyKey,
       }),
       signal: controller.signal,
     });

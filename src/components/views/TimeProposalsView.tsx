@@ -61,12 +61,12 @@ function formatRangeInZone(startIso: string, endIso: string, timeZone: string): 
     return { primary: startIso, secondary: '' };
   }
   const safeZone = (() => {
-    if (!timeZone) return undefined;
+    const candidate = timeZone || 'Asia/Dhaka';
     try {
-      Intl.DateTimeFormat(undefined, { timeZone });
-      return timeZone;
+      Intl.DateTimeFormat(undefined, { timeZone: candidate });
+      return candidate;
     } catch {
-      return undefined;
+      return 'Asia/Dhaka';
     }
   })();
 
@@ -150,6 +150,7 @@ export function TimeProposalsView({
   const isMountedRef = useRef(true);
   const requestIdRef = useRef(0);
   const hasLoadedOnceRef = useRef(false);
+  const knownProposalIdsRef = useRef<Set<string> | null>(null);
 
   const isAdmin = userRole === 'admin';
 
@@ -198,8 +199,10 @@ export function TimeProposalsView({
       setConfigured(res.configured !== false);
 
       if (!res.ok) {
-        setProposals([]);
-        onPendingCountChange?.(0);
+        if (!isBackground) {
+          setProposals([]);
+          onPendingCountChange?.(0);
+        }
         setLoadErrorCode(res.code || 'N8N_UNAVAILABLE');
         setLoadError(
           res.error ||
@@ -210,7 +213,28 @@ export function TimeProposalsView({
         return;
       }
 
-      const list = Array.isArray(res.proposals) ? res.proposals : [];
+      const rawList = Array.isArray(res.proposals) ? res.proposals : [];
+      // Deduplicate by proposal ID so duplicate rows never appear in the dashboard.
+      const dedupedMap = new Map<string, TimeProposalRecord>();
+      for (const item of rawList) {
+        if (item?.id) dedupedMap.set(item.id, item);
+      }
+      const list = Array.from(dedupedMap.values());
+
+      // Notify administrator when a new proposal arrives after initial load.
+      const currentIds = new Set(list.map((p) => p.id));
+      if (knownProposalIdsRef.current !== null) {
+        const newlyArrived = list.filter((p) => !knownProposalIdsRef.current!.has(p.id));
+        if (newlyArrived.length > 0) {
+          const description =
+            newlyArrived.length === 1
+              ? `${newlyArrived[0].customerName || 'A patient'} proposed a new time (${STATUS_DISPLAY[newlyArrived[0].status]}).`
+              : `${newlyArrived.length} new proposals are now available for review.`;
+          onToast('info', 'New appointment time proposal received.', description);
+        }
+      }
+      knownProposalIdsRef.current = currentIds;
+
       hasLoadedOnceRef.current = true;
       setProposals(list);
       const pendingCount = list.filter(
@@ -219,8 +243,10 @@ export function TimeProposalsView({
       onPendingCountChange?.(pendingCount);
     } catch (err) {
       if (!isMountedRef.current || requestId !== requestIdRef.current) return;
-      setProposals([]);
-      onPendingCountChange?.(0);
+      if (!isBackground) {
+        setProposals([]);
+        onPendingCountChange?.(0);
+      }
       setLoadErrorCode('N8N_UNAVAILABLE');
       setLoadError(
         err instanceof Error ? err.message : 'Failed to load appointment time proposals.',
@@ -232,20 +258,31 @@ export function TimeProposalsView({
         setLastRefreshedAt(new Date().toISOString());
       }
     }
-  }, [isAdmin, onPendingCountChange]);
+  }, [isAdmin, onPendingCountChange, onToast]);
 
   useEffect(() => {
     void loadProposals();
   }, [loadProposals]);
 
-  // Safe periodic refresh every 30 seconds while this view is open (paused during confirmation/submission).
+  // Automatic silent background polling every 12 seconds (Vercel serverless compatible),
+  // paused during review confirmation or active submission.
   useEffect(() => {
     if (!isAdmin || !configured) return;
     const timer = window.setInterval(() => {
-      if (submittingRef.current || confirmDecision) return;
+      if (submittingRef.current || confirmDecision || document.hidden) return;
       void loadProposals({ background: true });
-    }, 30_000);
-    return () => window.clearInterval(timer);
+    }, 12_000);
+    const onFocusOrVisible = () => {
+      if (document.hidden || submittingRef.current || confirmDecision) return;
+      void loadProposals({ background: true });
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
   }, [isAdmin, configured, confirmDecision, loadProposals]);
 
   const counts = useMemo(() => {
@@ -345,6 +382,18 @@ export function TimeProposalsView({
             'Set N8N_PROPOSAL_DECISION_WEBHOOK_URL and N8N_PROPOSAL_API_TOKEN on the server.',
         });
         onToast('error', 'Not configured', res.error || 'n8n decision webhook is not configured.');
+        return;
+      }
+
+      if (res.code === 'NOT_FOUND') {
+        setDecisionBanner({
+          proposalId: selected.id,
+          tone: 'error',
+          title: 'Proposal not found',
+          detail: res.error || 'This proposal no longer exists. Refreshing list…',
+        });
+        onToast('error', 'Proposal not found', res.error);
+        await loadProposals({ background: true });
         return;
       }
 
@@ -486,7 +535,7 @@ export function TimeProposalsView({
         <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
           {lastRefreshedAt ? (
             <span className="text-[11px] text-slate-400">
-              Updated {formatReceivedAt(lastRefreshedAt)} · Auto-sync 30s
+              Updated {formatReceivedAt(lastRefreshedAt)} · Auto-sync 12s
             </span>
           ) : null}
           <button
