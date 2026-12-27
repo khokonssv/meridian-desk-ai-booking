@@ -114,6 +114,18 @@ function cleanString(value: unknown): string {
 }
 
 /**
+ * Parses an ISO-8601 timestamp string (preserving explicit UTC offsets such as +06:00)
+ * into epoch milliseconds using Date.parse(), returning null if missing or non-finite.
+ */
+export function parseIsoTimestampMs(value: string): number | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
  * Accepts both string and numeric IDs (n8n Data Tables return numeric row IDs like `2`).
  */
 function cleanId(value: unknown): string {
@@ -561,10 +573,14 @@ export function normalizeProposalWithReason(raw: unknown): {
   let status = normalizeStatus(rec.status, parseStatus);
 
   // Flag pending proposals for manual review if required timestamps, Calendar ID, Event ID, or date consistency fail.
+  const propStartMs = parseIsoTimestampMs(proposedStart);
+  const propEndMs = parseIsoTimestampMs(proposedEnd);
+  const hasValidProposedRange =
+    propStartMs !== null && propEndMs !== null && propEndMs > propStartMs;
+
   if (
     status === 'pending' &&
-    (!proposedStart ||
-      !proposedEnd ||
+    (!hasValidProposedRange ||
       (calendarId && !calendarIdValid) ||
       (calendarEventId && !calendarEventIdValid) ||
       hasDateConflict)
@@ -1003,9 +1019,9 @@ export async function submitTimeProposalDecision(input: {
             },
           };
         }
-        const propStartMs = target.proposedStart ? new Date(target.proposedStart).getTime() : NaN;
-        const propEndMs = target.proposedEnd ? new Date(target.proposedEnd).getTime() : NaN;
-        if (Number.isNaN(propStartMs) || Number.isNaN(propEndMs) || propEndMs <= propStartMs) {
+        const propStartMs = parseIsoTimestampMs(target.proposedStart);
+        const propEndMs = parseIsoTimestampMs(target.proposedEnd);
+        if (propStartMs === null || propEndMs === null || propEndMs <= propStartMs) {
           return {
             statusCode: 422,
             body: {
@@ -1151,16 +1167,25 @@ export async function submitTimeProposalDecision(input: {
     if (input.decision === 'accept') {
       // Never mark accepted unless Calendar update actually succeeded.
       if (!calendarUpdated) {
+        const reportedCode = cleanString(parsed?.code).toUpperCase();
+        const mappedCode =
+          reportedCode === 'DATE_CONFLICT'
+            ? ('DATE_CONFLICT' as const)
+            : reportedCode === 'INVALID_CALENDAR_ID'
+              ? ('INVALID_CALENDAR_ID' as const)
+              : reportedCode === 'INVALID_REQUEST'
+                ? ('INVALID_REQUEST' as const)
+                : ('CALENDAR_UPDATE_FAILED' as const);
         const detailedError =
           googleApiError && !errorMsg.includes(googleApiError)
             ? `${errorMsg} (${googleApiError})`
             : errorMsg;
         return {
-          statusCode: 502,
+          statusCode: response.status >= 400 && response.status < 500 ? response.status : 502,
           body: {
             ok: false,
             configured: true,
-            code: 'CALENDAR_UPDATE_FAILED' as const,
+            code: mappedCode,
             executionId,
             httpStatus: response.status,
             proposalId: input.proposalId,

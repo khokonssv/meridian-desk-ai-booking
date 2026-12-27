@@ -473,6 +473,11 @@ export async function submitAdminTimeProposalDecision(
     status: data.status,
     calendarUpdated: Boolean(data.calendarUpdated),
     emailSent: Boolean(data.emailSent),
+    ...(data.originalAppointmentPreserved !== undefined
+      ? { originalAppointmentPreserved: Boolean(data.originalAppointmentPreserved) }
+      : {}),
+    ...(data.failedNode ? { failedNode: data.failedNode } : {}),
+    ...(data.googleApiError ? { googleApiError: data.googleApiError } : {}),
     message: data.message,
     warning: data.warning,
     error:

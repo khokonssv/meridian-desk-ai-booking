@@ -106,9 +106,55 @@ function formatReceivedAt(iso: string): string {
   }).format(d);
 }
 
-function isValidIsoTimestamp(value: string): boolean {
-  if (!value) return false;
-  return !Number.isNaN(new Date(value).getTime());
+function parseIsoTimestampMs(value: string): number | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isAcceptedParseStatus(parseStatus: string): boolean {
+  const norm = (parseStatus || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return !norm || norm === 'ready' || norm === 'ok' || norm === 'parsed';
+}
+
+function getAcceptValidationError(proposal: TimeProposalRecord | null): string | null {
+  if (!proposal) return 'No proposal selected.';
+  if (proposal.status !== 'pending' && proposal.status !== 'needs_review') {
+    return `This proposal is already ${STATUS_DISPLAY[proposal.status]}.`;
+  }
+  if (proposal.hasDateConflict) {
+    return (
+      proposal.dateConflictNote ||
+      'Cannot accept while proposed date sources conflict. Manual review required.'
+    );
+  }
+  if (proposal.calendarId && proposal.calendarIdValid === false) {
+    return (
+      proposal.calendarIdError ||
+      'Cannot accept until the Google Calendar ID is valid.'
+    );
+  }
+  if (proposal.calendarEventIdValid === false) {
+    return proposal.calendarEventId
+      ? 'Cannot accept until the Google Calendar Event ID is valid.'
+      : 'Cannot accept because the Google Calendar Event ID is missing.';
+  }
+  const startRaw = typeof proposal.proposedStart === 'string' ? proposal.proposedStart.trim() : '';
+  const endRaw = typeof proposal.proposedEnd === 'string' ? proposal.proposedEnd.trim() : '';
+  if (!startRaw || !endRaw) {
+    return 'Cannot accept because proposed start or end timestamp is missing.';
+  }
+  const startMs = parseIsoTimestampMs(startRaw);
+  const endMs = parseIsoTimestampMs(endRaw);
+  if (startMs === null || endMs === null) {
+    return 'Cannot accept because proposed start or end timestamp is invalid.';
+  }
+  if (endMs <= startMs) {
+    return 'Cannot accept because proposed end time must be after start time.';
+  }
+  return null;
 }
 
 function isSafeHttpUrl(raw: string): boolean {
@@ -328,16 +374,11 @@ export function TimeProposalsView({
     [proposals, selectedId],
   );
 
-  const selectedCanAccept = Boolean(
-    selected &&
-      (selected.status === 'pending' || selected.status === 'needs_review') &&
-      isValidIsoTimestamp(selected.proposedStart) &&
-      isValidIsoTimestamp(selected.proposedEnd) &&
-      selected.parseStatus.toLowerCase() === 'ready' &&
-      !selected.hasDateConflict &&
-      selected.calendarIdValid !== false &&
-      selected.calendarEventIdValid !== false,
+  const selectedAcceptError = useMemo(
+    () => getAcceptValidationError(selected),
+    [selected],
   );
+  const selectedCanAccept = Boolean(selected && !selectedAcceptError);
 
   const selectedCanReject = Boolean(
     selected && (selected.status === 'pending' || selected.status === 'needs_review'),
@@ -420,20 +461,32 @@ export function TimeProposalsView({
         return;
       }
 
-      if (res.code === 'INVALID_CALENDAR_ID' || res.code === 'DATE_CONFLICT') {
+      if (
+        res.code === 'INVALID_CALENDAR_ID' ||
+        res.code === 'DATE_CONFLICT' ||
+        res.code === 'INVALID_REQUEST'
+      ) {
         const title =
           res.code === 'DATE_CONFLICT'
             ? 'Conflicting proposed dates — Accept blocked'
-            : 'Invalid or incomplete Calendar ID — Accept blocked';
+            : res.code === 'INVALID_CALENDAR_ID'
+              ? 'Invalid or incomplete Calendar ID — Accept blocked'
+              : 'Verification failed — Accept blocked';
+        const detailParts = [
+          res.error ||
+            'This proposal cannot be accepted automatically until the validation issue is corrected.',
+          res.failedNode ? `Failed node: ${res.failedNode}.` : '',
+          res.googleApiError && !(res.error || '').includes(res.googleApiError)
+            ? `Google API error: ${res.googleApiError}`
+            : '',
+        ].filter(Boolean);
         setDecisionBanner({
           proposalId: selected.id,
           tone: 'error',
           title,
-          detail:
-            res.error ||
-            'This proposal cannot be accepted automatically until the date discrepancy or Calendar ID is corrected.',
+          detail: detailParts.join(' '),
         });
-        onToast('error', title, res.error);
+        onToast('error', title, detailParts.join(' '));
         await loadProposals();
         return;
       }
@@ -930,9 +983,9 @@ export function TimeProposalsView({
               ) : null}
 
               {selected.status === 'needs_review' ||
-              selected.parseStatus.toLowerCase() !== 'ready' ||
+              !isAcceptedParseStatus(selected.parseStatus) ||
               selected.hasDateConflict ||
-              selected.calendarIdValid === false ||
+              (selected.calendarId && selected.calendarIdValid === false) ||
               selected.calendarEventIdValid === false ||
               selected.googleApiError ? (
                 <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50 text-xs text-amber-900 flex items-start gap-2.5">
@@ -1144,16 +1197,7 @@ export function TimeProposalsView({
                   type="button"
                   disabled={!selectedCanAccept || submitting}
                   onClick={() => setConfirmDecision('accept')}
-                  title={
-                    !selectedCanAccept
-                      ? selected.hasDateConflict
-                        ? 'Cannot accept while proposed date sources conflict. Manual review required.'
-                        : selected.calendarIdValid === false ||
-                            selected.calendarEventIdValid === false
-                          ? 'Cannot accept until the Google Calendar ID and Event ID are valid.'
-                          : 'Proposed time needs verified start/end timestamps before accepting.'
-                      : undefined
-                  }
+                  title={selectedAcceptError || undefined}
                   className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#164E52] text-white rounded-lg hover:bg-[#103B3E] disabled:opacity-50 cursor-pointer"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
