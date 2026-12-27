@@ -18,6 +18,7 @@ import {
   fetchAdminTimeProposals,
   submitAdminTimeProposalDecision,
 } from '../../lib/api';
+import { syncAcceptedProposalToFirestore } from '../../lib/dataService';
 import { auth } from '../../lib/firebase';
 import { StatusLabel } from '../StatusLabel';
 import type {
@@ -32,6 +33,7 @@ import type {
 interface Props {
   userRole: UserRole;
   onPendingCountChange?: (count: number) => void;
+  onCalendarRefresh?: () => Promise<void>;
   onToast: (type: 'success' | 'error' | 'info', title: string, description?: string) => void;
 }
 
@@ -170,6 +172,7 @@ function isSafeHttpUrl(raw: string): boolean {
 export function TimeProposalsView({
   userRole,
   onPendingCountChange,
+  onCalendarRefresh,
   onToast,
 }: Props) {
   const [proposals, setProposals] = useState<TimeProposalRecord[]>([]);
@@ -512,21 +515,69 @@ export function TimeProposalsView({
         return;
       }
 
+      const syncCalendarAfterAccept = async (
+        proposal: TimeProposalRecord,
+        decisionRes: TimeProposalDecisionResponse,
+      ): Promise<{ ok: boolean; warning?: string }> => {
+        try {
+          const syncResult = await syncAcceptedProposalToFirestore({
+            leadId: proposal.leadId,
+            calendarEventId: decisionRes.calendarEventId || proposal.calendarEventId,
+            calendarEventUrl: decisionRes.calendarEventUrl || proposal.calendarEventUrl,
+            proposedStart: decisionRes.updatedStart || proposal.proposedStart,
+            proposedEnd: decisionRes.updatedEnd || proposal.proposedEnd,
+            timeZone: proposal.timeZone || 'Asia/Dhaka',
+          });
+          if (onCalendarRefresh) {
+            await onCalendarRefresh();
+          }
+          if (!syncResult.synced) {
+            return {
+              ok: false,
+              warning:
+                syncResult.reason === 'not_found'
+                  ? 'No matching dashboard appointment record was found to move automatically.'
+                  : 'The proposal timestamp could not be parsed for the dashboard calendar.',
+            };
+          }
+          return { ok: true };
+        } catch (syncErr) {
+          const detail =
+            syncErr instanceof Error ? syncErr.message : 'Unable to refresh dashboard calendar.';
+          return {
+            ok: false,
+            warning: `Dashboard calendar refresh failed: ${detail}`,
+          };
+        }
+      };
+
       if (res.partialSuccess && res.code === 'EMAIL_FAILED') {
         const accepted = res.status === 'accepted';
+        const calendarSync =
+          accepted && res.calendarUpdated
+            ? await syncCalendarAfterAccept(selected, res)
+            : { ok: true as const };
+        const detailParts = [
+          res.message || '',
+          res.warning ? `Email details: ${res.warning}` : '',
+          !calendarSync.ok && calendarSync.warning
+            ? `Google Calendar was updated, but ${calendarSync.warning}`
+            : '',
+        ].filter(Boolean);
         setDecisionBanner({
           proposalId: selected.id,
           tone: 'warning',
           title: accepted
-            ? 'Calendar updated — patient email failed'
+            ? !calendarSync.ok
+              ? 'Calendar updated — email & dashboard sync need attention'
+              : 'Calendar updated — patient email failed'
             : 'Proposal rejected — patient email failed',
-          detail:
-            `${res.message || ''} ${res.warning ? `Details: ${res.warning}` : ''}`.trim(),
+          detail: detailParts.join(' '),
         });
         onToast(
           'info',
           accepted ? 'Accepted (email failed)' : 'Rejected (email failed)',
-          res.warning || res.message,
+          detailParts.join(' ') || res.message,
         );
         await loadProposals();
         return;
@@ -543,6 +594,25 @@ export function TimeProposalsView({
         return;
       }
 
+      if (decision === 'accept' && res.calendarUpdated) {
+        const calendarSync = await syncCalendarAfterAccept(selected, res);
+        await loadProposals();
+        if (!calendarSync.ok) {
+          const warnMsg =
+            `The appointment was updated in Google Calendar and the proposal is Accepted, but the dashboard calendar could not fully refresh. ${calendarSync.warning || ''}`.trim();
+          setDecisionBanner({
+            proposalId: selected.id,
+            tone: 'warning',
+            title: 'Google Calendar updated — dashboard refresh warning',
+            detail: warnMsg,
+          });
+          onToast('info', 'Calendar updated (refresh warning)', warnMsg);
+          return;
+        }
+      } else {
+        await loadProposals();
+      }
+
       setDecisionBanner({
         proposalId: selected.id,
         tone: 'success',
@@ -550,7 +620,7 @@ export function TimeProposalsView({
         detail:
           res.message ||
           (decision === 'accept'
-            ? 'The existing Google Calendar event was updated and the patient was emailed.'
+            ? 'The existing Google Calendar event and dashboard calendar were updated, and the patient was emailed.'
             : 'The original Google Calendar event was left unchanged and the patient was emailed.'),
       });
       onToast(
@@ -558,7 +628,6 @@ export function TimeProposalsView({
         decision === 'accept' ? 'Proposed time accepted' : 'Proposed time rejected',
         res.message,
       );
-      await loadProposals();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to reach server.';
       setDecisionBanner({

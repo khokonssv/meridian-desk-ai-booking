@@ -500,6 +500,10 @@ export interface TimeProposalDecisionResponse {
   calendarUpdated: boolean;
   emailSent: boolean;
   originalAppointmentPreserved?: boolean;
+  calendarEventId?: string;
+  calendarEventUrl?: string;
+  updatedStart?: string;
+  updatedEnd?: string;
   failedNode?: string;
   googleApiError?: string;
   message?: string;

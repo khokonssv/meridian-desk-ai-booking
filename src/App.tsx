@@ -409,6 +409,21 @@ function AppShell() {
     }
   }, [pushToast]);
 
+  const refreshCalendarAppointments = useCallback(async () => {
+    if (!auth.currentUser) {
+      throw new Error('Administrator session is not active.');
+    }
+    setActivePortalScope('staff');
+    const [apptRows, leadRows, slotRows] = await Promise.all([
+      listAppointments(),
+      listLeads(),
+      listDoctorSlots(),
+    ]);
+    setAppointments(apptRows);
+    setLeads(leadRows);
+    setDoctorSlots(slotRows);
+  }, []);
+
   const refreshDoctorPortalData = useCallback(async () => {
     if (!doctorAuth.currentUser) return;
     setActivePortalScope('doctor');
@@ -1431,6 +1446,7 @@ function AppShell() {
             <TimeProposalsView
               userRole={userRole}
               onPendingCountChange={setPendingProposalCount}
+              onCalendarRefresh={refreshCalendarAppointments}
               onToast={pushToast}
             />
           ) : null}

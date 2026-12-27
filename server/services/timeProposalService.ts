@@ -1165,6 +1165,37 @@ export async function submitTimeProposalDecision(input: {
     }
 
     if (input.decision === 'accept') {
+      const updatedEventId = cleanString(
+        parsed?.calendarEventId ?? parsed?.calendar_event_id ?? parsed?.eventId ?? parsed?.event_id,
+      );
+      const updatedEventUrl = sanitizeSafeUrl(
+        parsed?.calendarEventUrl ??
+          parsed?.calendar_event_url ??
+          parsed?.eventUrl ??
+          parsed?.event_url ??
+          parsed?.htmlLink,
+      );
+      const updatedStart = cleanString(
+        parsed?.updatedStart ??
+          parsed?.updated_start ??
+          parsed?.newStart ??
+          parsed?.proposedStart ??
+          parsed?.proposed_start,
+      );
+      const updatedEnd = cleanString(
+        parsed?.updatedEnd ??
+          parsed?.updated_end ??
+          parsed?.newEnd ??
+          parsed?.proposedEnd ??
+          parsed?.proposed_end,
+      );
+      const updatedMeta = {
+        ...(updatedEventId ? { calendarEventId: updatedEventId } : {}),
+        ...(updatedEventUrl ? { calendarEventUrl: updatedEventUrl } : {}),
+        ...(updatedStart ? { updatedStart } : {}),
+        ...(updatedEnd ? { updatedEnd } : {}),
+      };
+
       // Never mark accepted unless Calendar update actually succeeded.
       if (!calendarUpdated) {
         const reportedCode = cleanString(parsed?.code).toUpperCase();
@@ -1217,6 +1248,7 @@ export async function submitTimeProposalDecision(input: {
             status: 'accepted' as TimeProposalStatus,
             calendarUpdated: true,
             emailSent: false,
+            ...updatedMeta,
             message:
               'The Google Calendar event was updated and the proposal is Accepted, but the patient confirmation email failed to send. Do not repeat the Calendar update blindly.',
             warning: errorMsg || 'Patient confirmation email failed to send.',
@@ -1237,6 +1269,7 @@ export async function submitTimeProposalDecision(input: {
             status: 'accepted' as TimeProposalStatus,
             calendarUpdated: true,
             emailSent: true,
+            ...updatedMeta,
             error: errorMsg,
           },
         };
@@ -1254,6 +1287,7 @@ export async function submitTimeProposalDecision(input: {
           status: 'accepted' as TimeProposalStatus,
           calendarUpdated: true,
           emailSent: true,
+          ...updatedMeta,
           message:
             'Proposed time accepted. The existing Google Calendar event was updated and a confirmation email was sent.',
         },

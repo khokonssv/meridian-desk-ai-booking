@@ -547,6 +547,194 @@ export async function deleteAppointment(appointmentId: string): Promise<void> {
   }
 }
 
+export interface AcceptedProposalSyncResult {
+  synced: boolean;
+  appointmentUpdated: boolean;
+  appointmentId?: string;
+  leadId?: string;
+  preferredDate?: string;
+  preferredTime?: string;
+  timeZone?: string;
+  reason?: 'not_found' | 'invalid_timestamp';
+}
+
+export function extractDateTimeInZone(
+  isoTimestamp: string,
+  timeZone: string,
+): { preferredDate: string; preferredTime: string; timeZone: string } | null {
+  const trimmed = (isoTimestamp || '').trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+
+  const safeZone = (() => {
+    const candidate = (timeZone || '').trim() || 'Asia/Dhaka';
+    try {
+      Intl.DateTimeFormat('en-US', { timeZone: candidate });
+      return candidate;
+    } catch {
+      return 'Asia/Dhaka';
+    }
+  })();
+
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: safeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(ms)).map((p) => [p.type, p.value]));
+  if (!parts.year || !parts.month || !parts.day || !parts.hour || !parts.minute) {
+    return null;
+  }
+  const hour = parts.hour === '00' ? '12' : parts.hour.padStart(2, '0');
+  const dayPeriod = (parts.dayPeriod || 'AM').toUpperCase();
+  return {
+    preferredDate: `${parts.year}-${parts.month}-${parts.day}`,
+    preferredTime: `${hour}:${parts.minute} ${dayPeriod}`,
+    timeZone: safeZone,
+  };
+}
+
+/**
+ * Synchronizes an already-updated Google Calendar event into the matching existing Firestore
+ * appointment (and linked lead / doctorSlot occupancy) without ever creating duplicate records.
+ */
+export async function syncAcceptedProposalToFirestore(input: {
+  leadId: string;
+  calendarEventId: string;
+  calendarEventUrl: string;
+  proposedStart: string;
+  proposedEnd: string;
+  timeZone: string;
+}): Promise<AcceptedProposalSyncResult> {
+  const startAt = sanitizeString(input.proposedStart || '', 50);
+  const endAt = sanitizeString(input.proposedEnd || '', 50);
+  const startMs = Date.parse(startAt);
+  const endMs = Date.parse(endAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    return { synced: false, appointmentUpdated: false, reason: 'invalid_timestamp' };
+  }
+
+  const slotParts = extractDateTimeInZone(startAt, input.timeZone || 'Asia/Dhaka');
+  if (!slotParts) {
+    return { synced: false, appointmentUpdated: false, reason: 'invalid_timestamp' };
+  }
+
+  const appointments = await listAppointments();
+  const targetEventId = (input.calendarEventId || '').trim();
+  const targetLeadId = (input.leadId || '').trim();
+
+  // Match strictly by original Google Calendar Event ID first, then fall back to Lead ID.
+  let existing =
+    (targetEventId
+      ? appointments.find((a) => (a.calendarEventId || '').trim() === targetEventId)
+      : undefined) || undefined;
+
+  if (!existing && targetLeadId) {
+    const leadMatches = appointments.filter((a) => (a.leadId || '').trim() === targetLeadId);
+    existing =
+      leadMatches.find((a) => a.status !== 'Cancelled') ||
+      leadMatches[0] ||
+      undefined;
+  }
+
+  if (!existing) {
+    return {
+      synced: false,
+      appointmentUpdated: false,
+      preferredDate: slotParts.preferredDate,
+      preferredTime: slotParts.preferredTime,
+      timeZone: slotParts.timeZone,
+      reason: 'not_found',
+    };
+  }
+
+  const effectiveEventId = sanitizeString(
+    (existing.calendarEventId || '').trim() || targetEventId,
+    200,
+  );
+  const effectiveEventUrl = sanitizeString(
+    (input.calendarEventUrl || '').trim() || (existing.calendarEventUrl || '').trim(),
+    600,
+  );
+  const confirmed = effectiveEventId.length > 0;
+  const safeTimezone = sanitizeString(slotParts.timeZone, 80);
+
+  await updateAppointment(existing.appointmentId, {
+    preferredDate: sanitizeString(slotParts.preferredDate, 20),
+    preferredTime: sanitizeString(slotParts.preferredTime, 30),
+    timezone: safeTimezone,
+    startAt,
+    endAt,
+    calendarEventId: effectiveEventId,
+    calendarEventUrl: effectiveEventUrl,
+    status: confirmed ? 'Confirmed' : 'Rescheduled',
+    bookingConfirmed: confirmed,
+  });
+
+  if (existing.leadId) {
+    await updateLead(existing.leadId, {
+      preferredDate: sanitizeString(slotParts.preferredDate, 20),
+      preferredTime: sanitizeString(slotParts.preferredTime, 30),
+      timezone: safeTimezone,
+      ...(confirmed
+        ? {
+            status: 'Booked' as LeadStatus,
+            followUpOptOut: true,
+            followupQueueStatus: 'stopped' as const,
+          }
+        : {}),
+    }).catch((err) => {
+      console.warn('Unable to sync accepted proposal to lead record:', err);
+    });
+  }
+
+  if (existing.doctorId && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(slotParts.preferredDate)) {
+    const newSlotId = buildDeterministicSlotId(
+      existing.doctorId,
+      slotParts.preferredDate,
+      slotParts.preferredTime,
+    );
+    const oldSlotId =
+      existing.preferredDate && existing.preferredTime
+        ? buildDeterministicSlotId(
+            existing.doctorId,
+            existing.preferredDate,
+            existing.preferredTime,
+          )
+        : '';
+
+    if (oldSlotId && oldSlotId !== newSlotId) {
+      await deleteDoctorSlot(oldSlotId).catch(() => null);
+    }
+
+    await createDoctorSlot({
+      slotId: newSlotId,
+      doctorId: existing.doctorId,
+      date: slotParts.preferredDate,
+      startAt,
+      endAt,
+      status: 'booked',
+    }).catch((err) => {
+      console.warn('Unable to update doctor slot occupancy after proposal acceptance:', err);
+    });
+  }
+
+  return {
+    synced: true,
+    appointmentUpdated: true,
+    appointmentId: existing.appointmentId,
+    leadId: existing.leadId,
+    preferredDate: slotParts.preferredDate,
+    preferredTime: slotParts.preferredTime,
+    timeZone: safeTimezone,
+  };
+}
+
 // ---------- Conversations CRUD ----------
 export async function listConversations(): Promise<ConversationRecord[]> {
   const path = 'conversations';
