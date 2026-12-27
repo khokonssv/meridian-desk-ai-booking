@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -100,7 +100,10 @@ export function AutomationLogsView({
     failed: 0,
     running: 0,
     waiting: 0,
+    successRate: null,
   });
+  const [totalCount, setTotalCount] = useState(0);
+  const [unresolvedWorkflows, setUnresolvedWorkflows] = useState<string[]>([]);
 
   const [workflowFilter, setWorkflowFilter] = useState('');
   const [execStatusFilter, setExecStatusFilter] = useState<
@@ -119,6 +122,8 @@ export function AutomationLogsView({
   const [detailData, setDetailData] = useState<N8nExecutionDetail | null>(null);
   const [detailError, setDetailError] = useState('');
 
+  const requestIdRef = useRef(0);
+
   const filtered = useMemo(() => {
     if (statusFilter === 'All') return logs;
     return logs.filter((l) => l.status === statusFilter);
@@ -127,6 +132,7 @@ export function AutomationLogsView({
   const loadN8nLogs = useCallback(
     async (cursorOverride?: string) => {
       if (!isAdmin) return;
+      const requestId = ++requestIdRef.current;
       const cursorToUse = cursorOverride !== undefined ? cursorOverride : currentCursor;
 
       setExecLoading(true);
@@ -135,6 +141,7 @@ export function AutomationLogsView({
       try {
         const user = auth.currentUser;
         if (!user) {
+          if (requestId !== requestIdRef.current) return;
           setExecError('Sign in with a verified administrator account to load n8n executions.');
           setExecErrorCode('UNAUTHORIZED');
           return;
@@ -153,10 +160,14 @@ export function AutomationLogsView({
           endDate: endDate || undefined,
         });
 
+        if (requestId !== requestIdRef.current) return;
+
         setExecConfigured(res.configured !== false);
         setWorkflows(res.workflows);
         setCapturedErrors(res.capturedErrors);
         setSummary(res.summary);
+        setTotalCount(res.pagination.totalCount ?? res.summary.total);
+        setUnresolvedWorkflows(res.unresolvedWorkflows || []);
         setNextCursor(res.pagination.nextCursor);
         setLastRefreshedAt(new Date().toISOString());
 
@@ -169,11 +180,14 @@ export function AutomationLogsView({
 
         setExecutions(res.executions);
       } catch (err) {
+        if (requestId !== requestIdRef.current) return;
         setExecutions([]);
         setExecErrorCode('N8N_UNAVAILABLE');
         setExecError(err instanceof Error ? err.message : 'Unable to reach automation logs API.');
       } finally {
-        setExecLoading(false);
+        if (requestId === requestIdRef.current) {
+          setExecLoading(false);
+        }
       }
     },
     [isAdmin, currentCursor, workflows, workflowFilter, execStatusFilter, startDate, endDate],
@@ -342,7 +356,7 @@ export function AutomationLogsView({
       {activeTab === 'n8n' && isAdmin ? (
         <div className="space-y-5">
           {/* Summary Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <p className="text-xs font-medium text-slate-500">Total Executions</p>
               <p className="text-2xl font-semibold text-slate-900 mt-1 tabular-nums">
@@ -367,7 +381,24 @@ export function AutomationLogsView({
                 {summary.running}
               </p>
             </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs font-medium text-slate-500">Success Rate</p>
+              <p className="text-2xl font-semibold text-slate-900 mt-1 tabular-nums">
+                {typeof summary.successRate === 'number' ? `${summary.successRate}%` : '—'}
+              </p>
+            </div>
           </div>
+
+          {execConfigured && !execError && unresolvedWorkflows.length > 0 ? (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-900 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <p className="leading-relaxed">
+                Unresolved Meridian Desk workflow IDs ({unresolvedWorkflows.length}):{' '}
+                <span className="font-medium">{unresolvedWorkflows.join(', ')}</span>. Only
+                verified Meridian Desk workflows are queried.
+              </p>
+            </div>
+          ) : null}
 
           {/* Filters */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
@@ -585,7 +616,10 @@ export function AutomationLogsView({
               {/* Pagination */}
               {cursorHistory.length > 0 || nextCursor ? (
                 <div className="px-4 py-3 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
-                  <span>Page {cursorHistory.length + 1}</span>
+                  <span>
+                    Page {cursorHistory.length + 1}
+                    {totalCount > 0 ? ` of ${Math.max(1, Math.ceil(totalCount / 25))} · ${totalCount} Meridian Desk executions` : ''}
+                  </span>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"

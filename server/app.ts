@@ -460,17 +460,22 @@ app.post('/api/admin/time-proposals/:id/decision', async (req: Request, res: Res
 
 // I. Centralized Automation Logs (Verified Admin Only)
 app.get('/api/admin/automation-logs', async (req: Request, res: Response) => {
+  res.set({
+    'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+    Pragma: 'no-cache',
+    Expires: '0',
+  });
   const authResult = await verifyVerifiedAdminRequest(req, 'view automation logs');
   if (!authResult.ok) {
     res.status(authResult.statusCode).json({
       ok: false,
       configured: isN8nApiConfigured(),
       code: 'UNAUTHORIZED',
-      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0 },
+      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0, successRate: null },
       executions: [],
       capturedErrors: [],
       workflows: [],
-      pagination: { limit: 25, nextCursor: null, hasMore: false },
+      pagination: { limit: 25, nextCursor: null, hasMore: false, totalCount: 0 },
       error: authResult.error,
     });
     return;
@@ -482,11 +487,11 @@ app.get('/api/admin/automation-logs', async (req: Request, res: Response) => {
       ok: false,
       configured: isN8nApiConfigured(),
       code: 'INVALID_REQUEST',
-      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0 },
+      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0, successRate: null },
       executions: [],
       capturedErrors: [],
       workflows: [],
-      pagination: { limit: 25, nextCursor: null, hasMore: false },
+      pagination: { limit: 25, nextCursor: null, hasMore: false, totalCount: 0 },
       error: 'Invalid automation logs query parameters.',
       details: parsed.error.flatten().fieldErrors,
     });
@@ -505,17 +510,22 @@ app.get('/api/admin/automation-logs', async (req: Request, res: Response) => {
       ok: false,
       configured: isN8nApiConfigured(),
       code: 'N8N_UNAVAILABLE',
-      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0 },
+      summary: { total: 0, successful: 0, failed: 0, running: 0, waiting: 0, successRate: null },
       executions: [],
       capturedErrors: [],
       workflows: [],
-      pagination: { limit: parsed.data.limit, nextCursor: null, hasMore: false },
+      pagination: { limit: parsed.data.limit, nextCursor: null, hasMore: false, totalCount: 0 },
       error: 'Unexpected server error while loading automation logs.',
     });
   }
 });
 
 app.get('/api/admin/automation-logs/:executionId', async (req: Request, res: Response) => {
+  res.set({
+    'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+    Pragma: 'no-cache',
+    Expires: '0',
+  });
   const authResult = await verifyVerifiedAdminRequest(req, 'view automation log details');
   if (!authResult.ok) {
     res.status(authResult.statusCode).json({

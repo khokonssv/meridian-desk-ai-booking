@@ -1,4 +1,12 @@
 import { z } from 'zod';
+import {
+  MERIDIAN_DESK_WORKFLOW_REGISTRY,
+  normalizeWorkflowNameForExactMatch,
+  resolveMeridianRegistry,
+  validateMeridianWorkflowRegistry,
+  type RemoteN8nWorkflowSummary,
+  type ResolvedMeridianRegistry,
+} from '../config/meridianWorkflowRegistry.ts';
 import { isSafeExternalUrl } from './webhookClient.ts';
 
 export type N8nExecutionStatus =
@@ -13,7 +21,8 @@ export interface N8nWorkflowOption {
   id: string;
   name: string;
   active?: boolean;
-  source: 'n8n' | 'known';
+  source: 'registry';
+  idSource?: 'verified' | 'env' | 'n8n_exact_name' | 'unresolved';
 }
 
 export interface N8nExecutionRecord {
@@ -44,21 +53,17 @@ export interface N8nExecutionSummary {
   failed: number;
   running: number;
   waiting: number;
+  successRate: number | null;
 }
 
-export const KNOWN_MERIDIAN_WORKFLOW_NAMES = [
-  'AI Lead Intake & Appointment Confirmation API',
-  'Appointment Availability & Booking API',
-  'Appointment Lead Follow-up Automation',
-  'Gemini AI Lead & Appointment Assistant API',
-  'Meridian Desk - Calendar Time Proposal Intake',
-  'Meridian Desk - List Time Proposals API',
-  'Meridian Desk - Process Time Proposal Decision API',
-  'Meridian Desk - Doctor Portal Onboarding Email',
-  'Healthcare Customer Support - Facebook Messenger',
-] as const;
+export const KNOWN_MERIDIAN_WORKFLOW_NAMES = MERIDIAN_DESK_WORKFLOW_REGISTRY.map(
+  (wf) => wf.name,
+);
 
 const DEFAULT_N8N_BASE_URL = 'https://parvj.sg-node8n.serverdoor.com';
+const MAX_EXECUTION_PAGES_PER_WORKFLOW = 5;
+const EXECUTIONS_FETCH_PAGE_SIZE = 100;
+const MAX_WORKFLOW_LIST_PAGES = 4;
 
 export function getN8nBaseUrl(): string {
   const explicit = process.env.N8N_BASE_URL?.trim();
@@ -108,7 +113,6 @@ export function redactSensitiveText(input: unknown, maxLength = 2000): string {
     .replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*["']?[^\s"',;}]+["']?/gi, '$1=[REDACTED]')
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]')
     .replace(/(?:\+?\d[\d\s().-]{7,}\d)/g, (match) => {
-      // Avoid redacting plain ISO dates like 2026-12-26 or short execution IDs.
       if (/^\d{4}-\d{2}-\d{2}$/.test(match.trim())) return match;
       return '[REDACTED_PHONE]';
     });
@@ -161,6 +165,77 @@ function computeDurationMs(startedAt: string, stoppedAt: string): number | null 
   const stop = new Date(stoppedAt).getTime();
   if (Number.isNaN(start) || Number.isNaN(stop) || stop < start) return null;
   return stop - start;
+}
+
+function parseDateBounds(startDate?: string, endDate?: string): {
+  startMs: number | null;
+  endMs: number | null;
+} {
+  const startMs =
+    startDate && !Number.isNaN(new Date(startDate).getTime())
+      ? new Date(startDate).getTime()
+      : null;
+  const endMs =
+    endDate && !Number.isNaN(new Date(endDate).getTime())
+      ? (() => {
+          const d = new Date(endDate);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(endDate.trim())) {
+            d.setUTCHours(23, 59, 59, 999);
+          }
+          return d.getTime();
+        })()
+      : null;
+  return { startMs, endMs };
+}
+
+function parseOffsetCursor(cursor?: string): number {
+  if (!cursor) return 0;
+  const trimmed = cursor.trim();
+  const match = trimmed.match(/^(?:offset:)?(\d+)$/);
+  if (!match) return 0;
+  const parsed = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return parsed;
+}
+
+function emptySummary(): N8nExecutionSummary {
+  return {
+    total: 0,
+    successful: 0,
+    failed: 0,
+    running: 0,
+    waiting: 0,
+    successRate: null,
+  };
+}
+
+function summarizeExecutions(list: N8nExecutionRecord[]): N8nExecutionSummary {
+  const summary: N8nExecutionSummary = emptySummary();
+  summary.total = list.length;
+  for (const item of list) {
+    if (item.status === 'success') summary.successful += 1;
+    else if (item.status === 'error') summary.failed += 1;
+    else if (item.status === 'running') summary.running += 1;
+    else if (item.status === 'waiting') summary.waiting += 1;
+  }
+  const completed = summary.successful + summary.failed;
+  summary.successRate =
+    completed > 0
+      ? Math.round((summary.successful / completed) * 100)
+      : summary.total > 0
+        ? Math.round((summary.successful / summary.total) * 100)
+        : null;
+  return summary;
+}
+
+function toWorkflowOptions(resolved: ResolvedMeridianRegistry): N8nWorkflowOption[] {
+  return resolved.workflows.map((wf) => ({
+    id: wf.id,
+    name: wf.name,
+    active: wf.active,
+    source: 'registry',
+    idSource: wf.idSource,
+  }));
 }
 
 export const executionIdParamSchema = z
@@ -256,40 +331,44 @@ export function recordCapturedError(input: z.infer<typeof n8nErrorTriggerSchema>
   return { duplicate: false, record };
 }
 
-export function getCapturedErrorLogs(filters?: {
-  workflowId?: string;
-  workflowName?: string;
-  status?: string;
-  startDate?: string;
-  endDate?: string;
-}): N8nExecutionRecord[] {
-  const startMs =
-    filters?.startDate && !Number.isNaN(new Date(filters.startDate).getTime())
-      ? new Date(filters.startDate).getTime()
-      : null;
-  const endMs =
-    filters?.endDate && !Number.isNaN(new Date(filters.endDate).getTime())
-      ? (() => {
-          const d = new Date(filters.endDate);
-          if (/^\d{4}-\d{2}-\d{2}$/.test(filters.endDate.trim())) {
-            d.setUTCHours(23, 59, 59, 999);
-          }
-          return d.getTime();
-        })()
-      : null;
+/**
+ * Returns only captured Error Trigger records whose exact workflowId is registered
+ * in the Meridian Desk workflow registry.
+ */
+export function getCapturedErrorLogs(
+  allowedWorkflowIds: Set<string>,
+  workflowNameById: Map<string, string>,
+  filters?: {
+    workflowId?: string;
+    workflowName?: string;
+    status?: string;
+    startDate?: string;
+    endDate?: string;
+  },
+): N8nExecutionRecord[] {
+  if (allowedWorkflowIds.size === 0) return [];
+  const { startMs, endMs } = parseDateBounds(filters?.startDate, filters?.endDate);
+  const filterNameNorm = filters?.workflowName
+    ? normalizeWorkflowNameForExactMatch(filters.workflowName)
+    : '';
 
   const list: N8nExecutionRecord[] = [];
   for (const key of capturedErrorOrder) {
     const item = capturedErrorMap.get(key);
     if (!item) continue;
+    // Strict project-level isolation: never expose errors from unregistered workflow IDs.
+    if (!item.workflowId || !allowedWorkflowIds.has(item.workflowId)) continue;
     if (filters?.status && filters.status !== 'all' && filters.status !== 'error') continue;
     if (filters?.workflowId && item.workflowId !== filters.workflowId) continue;
+
+    const canonicalName = workflowNameById.get(item.workflowId) || item.workflowName;
     if (
-      filters?.workflowName &&
-      item.workflowName.toLowerCase() !== filters.workflowName.toLowerCase()
+      filterNameNorm &&
+      normalizeWorkflowNameForExactMatch(canonicalName) !== filterNameNorm
     ) {
       continue;
     }
+
     const ts = new Date(item.startedAt).getTime();
     if (startMs !== null && !Number.isNaN(ts) && ts < startMs) continue;
     if (endMs !== null && !Number.isNaN(ts) && ts > endMs) continue;
@@ -298,7 +377,7 @@ export function getCapturedErrorLogs(filters?: {
       executionId: item.executionId,
       executionUrl: item.executionUrl,
       workflowId: item.workflowId,
-      workflowName: item.workflowName,
+      workflowName: canonicalName,
       status: item.status,
       rawStatus: item.rawStatus,
       startedAt: item.startedAt,
@@ -312,86 +391,142 @@ export function getCapturedErrorLogs(filters?: {
   return list;
 }
 
-export function findCapturedErrorByExecutionId(executionId: string): N8nExecutionDetail | null {
+export function findCapturedErrorByExecutionId(
+  executionId: string,
+  allowedWorkflowIds: Set<string>,
+): N8nExecutionDetail | null {
+  if (allowedWorkflowIds.size === 0) return null;
   for (const key of capturedErrorOrder) {
     const item = capturedErrorMap.get(key);
-    if (item && item.executionId === executionId) {
+    if (
+      item &&
+      item.executionId === executionId &&
+      item.workflowId &&
+      allowedWorkflowIds.has(item.workflowId)
+    ) {
       return item;
     }
   }
   return null;
 }
 
-// Cache workflow metadata briefly to reduce load on n8n during dashboard refreshes.
-let cachedWorkflows: { expiresAt: number; list: N8nWorkflowOption[] } | null = null;
+// Cache resolved remote workflow metadata briefly per baseUrl to reduce load on n8n.
+let cachedRemoteWorkflows: {
+  baseUrl: string;
+  expiresAt: number;
+  list: RemoteN8nWorkflowSummary[];
+} | null = null;
 const WORKFLOW_CACHE_TTL_MS = 60_000;
 
-function mergeWorkflowOptions(remote: N8nWorkflowOption[]): N8nWorkflowOption[] {
-  const byNameLower = new Map<string, N8nWorkflowOption>();
-  for (const wf of remote) {
-    byNameLower.set(wf.name.toLowerCase(), wf);
+async function fetchRemoteN8nWorkflows(
+  baseUrl: string,
+  apiKey: string,
+): Promise<RemoteN8nWorkflowSummary[]> {
+  if (
+    cachedRemoteWorkflows &&
+    cachedRemoteWorkflows.baseUrl === baseUrl &&
+    cachedRemoteWorkflows.expiresAt > Date.now()
+  ) {
+    return cachedRemoteWorkflows.list;
   }
-  const merged = [...remote];
-  for (const knownName of KNOWN_MERIDIAN_WORKFLOW_NAMES) {
-    if (!byNameLower.has(knownName.toLowerCase())) {
-      merged.push({ id: '', name: knownName, source: 'known' });
+
+  const collected: RemoteN8nWorkflowSummary[] = [];
+  let cursor = '';
+
+  for (let page = 0; page < MAX_WORKFLOW_LIST_PAGES; page += 1) {
+    const params = new URLSearchParams();
+    params.set('limit', '250');
+    if (cursor) params.set('cursor', cursor);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/workflows?${params.toString()}`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-N8N-API-KEY': apiKey,
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) break;
+
+      const json = (await res.json()) as {
+        data?: Array<Record<string, unknown>>;
+        nextCursor?: string | null;
+      };
+      const raw = Array.isArray(json.data) ? json.data : [];
+      for (const wf of raw) {
+        const id =
+          typeof wf.id === 'string' || typeof wf.id === 'number' ? String(wf.id).trim() : '';
+        const name = typeof wf.name === 'string' ? wf.name.trim() : '';
+        if (!id || !name) continue;
+        const homeProject =
+          wf.homeProject && typeof wf.homeProject === 'object'
+            ? (wf.homeProject as Record<string, unknown>)
+            : null;
+        const projectId =
+          (typeof homeProject?.id === 'string' && homeProject.id.trim()) ||
+          (typeof wf.projectId === 'string' && wf.projectId.trim()) ||
+          undefined;
+        collected.push({
+          id,
+          name,
+          active: typeof wf.active === 'boolean' ? wf.active : undefined,
+          projectId,
+        });
+      }
+
+      const next = typeof json.nextCursor === 'string' ? json.nextCursor.trim() : '';
+      if (!next) break;
+      cursor = next;
+    } catch {
+      clearTimeout(timer);
+      break;
     }
   }
-  return merged.sort((a, b) => a.name.localeCompare(b.name));
+
+  if (collected.length > 0) {
+    cachedRemoteWorkflows = {
+      baseUrl,
+      expiresAt: Date.now() + WORKFLOW_CACHE_TTL_MS,
+      list: collected,
+    };
+  }
+  return collected;
 }
 
-async function fetchN8nWorkflows(baseUrl: string, apiKey: string): Promise<N8nWorkflowOption[]> {
-  if (cachedWorkflows && cachedWorkflows.expiresAt > Date.now()) {
-    return cachedWorkflows.list;
+async function getResolvedMeridianRegistry(
+  baseUrl?: string,
+  apiKey?: string,
+): Promise<ResolvedMeridianRegistry> {
+  const preCheck = validateMeridianWorkflowRegistry();
+  if (!preCheck.valid) {
+    return {
+      valid: false,
+      error: preCheck.reason || 'Meridian Desk workflow registry is unavailable.',
+      workflows: [],
+      allowedIds: new Set(),
+      nameById: new Map(),
+      unresolvedNames: [],
+    };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
-  try {
-    const res = await fetch(`${baseUrl}/api/v1/workflows?limit=250`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'X-N8N-API-KEY': apiKey,
-      },
-      signal: controller.signal,
+  const remote =
+    baseUrl && apiKey && isSafeExternalUrl(baseUrl)
+      ? await fetchRemoteN8nWorkflows(baseUrl, apiKey)
+      : [];
+
+  const resolved = resolveMeridianRegistry(remote);
+  if (resolved.valid && resolved.unresolvedNames.length > 0) {
+    console.warn('[automation-logs] Unresolved Meridian Desk workflow IDs', {
+      unresolvedCount: resolved.unresolvedNames.length,
+      unresolvedNames: resolved.unresolvedNames,
     });
-    clearTimeout(timer);
-    if (!res.ok) return mergeWorkflowOptions([]);
-    const json = (await res.json()) as { data?: Array<Record<string, unknown>> };
-    const raw = Array.isArray(json.data) ? json.data : [];
-    const list: N8nWorkflowOption[] = raw
-      .map((wf) => ({
-        id: typeof wf.id === 'string' || typeof wf.id === 'number' ? String(wf.id) : '',
-        name: typeof wf.name === 'string' ? wf.name.trim() : '',
-        active: typeof wf.active === 'boolean' ? wf.active : undefined,
-        source: 'n8n' as const,
-      }))
-      .filter((wf) => Boolean(wf.name));
-    const merged = mergeWorkflowOptions(list);
-    cachedWorkflows = { expiresAt: Date.now() + WORKFLOW_CACHE_TTL_MS, list: merged };
-    return merged;
-  } catch {
-    clearTimeout(timer);
-    return mergeWorkflowOptions([]);
   }
-}
-
-function summarizeExecutions(list: N8nExecutionRecord[]): N8nExecutionSummary {
-  const summary: N8nExecutionSummary = {
-    total: list.length,
-    successful: 0,
-    failed: 0,
-    running: 0,
-    waiting: 0,
-  };
-  for (const item of list) {
-    if (item.status === 'success') summary.successful += 1;
-    else if (item.status === 'error') summary.failed += 1;
-    else if (item.status === 'running') summary.running += 1;
-    else if (item.status === 'waiting') summary.waiting += 1;
-  }
-  return summary;
+  return resolved;
 }
 
 function extractExecutionError(rawExec: Record<string, unknown>): {
@@ -400,9 +535,10 @@ function extractExecutionError(rawExec: Record<string, unknown>): {
   errorDescription: string;
   errorStack: string;
 } {
-  const data = rawExec.data && typeof rawExec.data === 'object'
-    ? (rawExec.data as Record<string, unknown>)
-    : null;
+  const data =
+    rawExec.data && typeof rawExec.data === 'object'
+      ? (rawExec.data as Record<string, unknown>)
+      : null;
   const resultData =
     data?.resultData && typeof data.resultData === 'object'
       ? (data.resultData as Record<string, unknown>)
@@ -430,7 +566,6 @@ function extractExecutionError(rawExec: Record<string, unknown>): {
     (typeof errObj?.description === 'string' && errObj.description) || '';
   let errorStack = typeof errObj?.stack === 'string' ? errObj.stack : '';
 
-  // Scan runData for a node-level error if top-level resultData.error is absent.
   if (!errorMessage && resultData?.runData && typeof resultData.runData === 'object') {
     const runData = resultData.runData as Record<string, unknown>;
     for (const [nodeName, runs] of Object.entries(runData)) {
@@ -461,12 +596,194 @@ function extractExecutionError(rawExec: Record<string, unknown>): {
   };
 }
 
+interface SingleWorkflowFetchResult {
+  ok: boolean;
+  unauthorized: boolean;
+  timedOut: boolean;
+  error: string;
+  records: N8nExecutionRecord[];
+}
+
+async function fetchExecutionsForRegisteredWorkflow(input: {
+  baseUrl: string;
+  apiKey: string;
+  workflowId: string;
+  allowedIds: Set<string>;
+  nameById: Map<string, string>;
+  status: string;
+  startMs: number | null;
+  endMs: number | null;
+}): Promise<SingleWorkflowFetchResult> {
+  // Defense-in-depth: refuse to query any workflow ID outside the Meridian Desk registry.
+  if (!input.allowedIds.has(input.workflowId)) {
+    return { ok: true, unauthorized: false, timedOut: false, error: '', records: [] };
+  }
+
+  const records: N8nExecutionRecord[] = [];
+  let cursor = '';
+
+  for (let page = 0; page < MAX_EXECUTION_PAGES_PER_WORKFLOW; page += 1) {
+    const params = new URLSearchParams();
+    params.set('limit', String(EXECUTIONS_FETCH_PAGE_SIZE));
+    params.set('includeData', 'false');
+    params.set('workflowId', input.workflowId);
+    if (cursor) params.set('cursor', cursor);
+    if (input.status !== 'all') {
+      params.set('status', input.status);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const res = await fetch(`${input.baseUrl}/api/v1/executions?${params.toString()}`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-N8N-API-KEY': input.apiKey,
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (res.status === 401 || res.status === 403) {
+        return {
+          ok: false,
+          unauthorized: true,
+          timedOut: false,
+          error: 'n8n rejected N8N_API_KEY. Verify your n8n API key on the server.',
+          records: [],
+        };
+      }
+
+      const rawText = await res.text();
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+      } catch {
+        parsed = null;
+      }
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          unauthorized: false,
+          timedOut: false,
+          error:
+            (typeof parsed?.message === 'string' && redactSensitiveText(parsed.message, 400)) ||
+            `n8n executions API returned HTTP ${res.status}.`,
+          records,
+        };
+      }
+
+      const rawList = Array.isArray(parsed?.data)
+        ? (parsed.data as Array<Record<string, unknown>>)
+        : [];
+      let reachedBeforeStart = false;
+
+      for (const rawExec of rawList) {
+        const executionId =
+          typeof rawExec.id === 'string' || typeof rawExec.id === 'number'
+            ? String(rawExec.id)
+            : '';
+        if (!executionId) continue;
+
+        const execWorkflowId =
+          typeof rawExec.workflowId === 'string' || typeof rawExec.workflowId === 'number'
+            ? String(rawExec.workflowId).trim()
+            : '';
+        // Strict post-fetch allowlist verification — never trust upstream filtering alone.
+        if (!execWorkflowId || !input.allowedIds.has(execWorkflowId)) continue;
+
+        const startedAt = typeof rawExec.startedAt === 'string' ? rawExec.startedAt : '';
+        const stoppedAt = typeof rawExec.stoppedAt === 'string' ? rawExec.stoppedAt : '';
+        const ts = startedAt ? new Date(startedAt).getTime() : NaN;
+
+        if (input.startMs !== null && !Number.isNaN(ts) && ts < input.startMs) {
+          reachedBeforeStart = true;
+          continue;
+        }
+        if (input.endMs !== null && !Number.isNaN(ts) && ts > input.endMs) {
+          continue;
+        }
+
+        const status = normalizeStatus(rawExec.status, rawExec.finished);
+        const captured = findCapturedErrorByExecutionId(executionId, input.allowedIds);
+        const extracted = extractExecutionError(rawExec);
+        const failedNode = extracted.failedNode || captured?.failedNode || '';
+        const errorSummary = (extracted.errorMessage || captured?.errorSummary || '').slice(0, 220);
+
+        records.push({
+          executionId,
+          executionUrl: buildExecutionUrl(input.baseUrl, execWorkflowId, executionId),
+          workflowId: execWorkflowId,
+          workflowName: input.nameById.get(execWorkflowId) || `Workflow ${execWorkflowId}`,
+          status,
+          rawStatus: typeof rawExec.status === 'string' ? rawExec.status : status,
+          startedAt,
+          stoppedAt,
+          durationMs: computeDurationMs(startedAt, stoppedAt),
+          failedNode,
+          errorSummary,
+          source: 'n8n_api',
+        });
+      }
+
+      const nextCursor =
+        typeof parsed?.nextCursor === 'string' && parsed.nextCursor.trim()
+          ? parsed.nextCursor.trim()
+          : '';
+      if (!nextCursor || reachedBeforeStart || rawList.length === 0) break;
+      cursor = nextCursor;
+    } catch (err) {
+      clearTimeout(timer);
+      const timedOut = err instanceof Error && err.name === 'AbortError';
+      return {
+        ok: false,
+        unauthorized: false,
+        timedOut,
+        error: timedOut
+          ? 'Timed out while loading execution history from n8n.'
+          : 'Unable to reach the n8n REST API.',
+        records,
+      };
+    }
+  }
+
+  return { ok: true, unauthorized: false, timedOut: false, error: '', records };
+}
+
 export async function listN8nExecutions(query: z.infer<typeof n8nLogsQuerySchema>) {
   const apiKey = getN8nApiKey();
   const baseUrl = getN8nBaseUrl();
-  const capturedErrors = getCapturedErrorLogs(query);
+
+  // Fail closed if the Meridian Desk workflow registry is invalid or unavailable.
+  const preCheck = validateMeridianWorkflowRegistry();
+  if (!preCheck.valid) {
+    return {
+      statusCode: 503,
+      body: {
+        ok: false,
+        configured: Boolean(apiKey),
+        code: 'REGISTRY_UNAVAILABLE' as const,
+        summary: emptySummary(),
+        executions: [] as N8nExecutionRecord[],
+        capturedErrors: [] as N8nExecutionRecord[],
+        workflows: [] as N8nWorkflowOption[],
+        pagination: {
+          limit: query.limit,
+          nextCursor: null,
+          hasMore: false,
+          totalCount: 0,
+        },
+        error: preCheck.reason || 'Meridian Desk workflow registry could not be loaded.',
+      },
+    };
+  }
 
   if (!apiKey) {
+    const registry = await getResolvedMeridianRegistry();
+    const capturedErrors = getCapturedErrorLogs(registry.allowedIds, registry.nameById, query);
     return {
       statusCode: 503,
       body: {
@@ -476,12 +793,14 @@ export async function listN8nExecutions(query: z.infer<typeof n8nLogsQuerySchema
         summary: summarizeExecutions(capturedErrors),
         executions: [] as N8nExecutionRecord[],
         capturedErrors,
-        workflows: mergeWorkflowOptions([]),
+        workflows: toWorkflowOptions(registry),
         pagination: {
           limit: query.limit,
           nextCursor: null,
           hasMore: false,
+          totalCount: 0,
         },
+        unresolvedWorkflows: registry.unresolvedNames,
         error:
           'Historical n8n execution retrieval is not configured. Set N8N_API_KEY (and optionally N8N_BASE_URL) on the server to monitor live executions.',
       },
@@ -489,6 +808,8 @@ export async function listN8nExecutions(query: z.infer<typeof n8nLogsQuerySchema
   }
 
   if (!isSafeExternalUrl(baseUrl)) {
+    const registry = await getResolvedMeridianRegistry();
+    const capturedErrors = getCapturedErrorLogs(registry.allowedIds, registry.nameById, query);
     return {
       statusCode: 503,
       body: {
@@ -498,196 +819,158 @@ export async function listN8nExecutions(query: z.infer<typeof n8nLogsQuerySchema
         summary: summarizeExecutions(capturedErrors),
         executions: [] as N8nExecutionRecord[],
         capturedErrors,
-        workflows: mergeWorkflowOptions([]),
+        workflows: toWorkflowOptions(registry),
         pagination: {
           limit: query.limit,
           nextCursor: null,
           hasMore: false,
+          totalCount: 0,
         },
+        unresolvedWorkflows: registry.unresolvedNames,
         error: 'Configured N8N_BASE_URL is invalid or not permitted.',
       },
     };
   }
 
-  const workflows = await fetchN8nWorkflows(baseUrl, apiKey);
-  const workflowNameById = new Map<string, string>();
-  let resolvedWorkflowId = query.workflowId;
-  for (const wf of workflows) {
-    if (wf.id) {
-      workflowNameById.set(wf.id, wf.name);
-      if (
-        !resolvedWorkflowId &&
-        query.workflowName &&
-        wf.name.toLowerCase() === query.workflowName.toLowerCase()
-      ) {
-        resolvedWorkflowId = wf.id;
-      }
-    }
-  }
-
-  const params = new URLSearchParams();
-  params.set('limit', String(query.limit));
-  params.set('includeData', 'false');
-  if (query.cursor) params.set('cursor', query.cursor);
-  if (resolvedWorkflowId) params.set('workflowId', resolvedWorkflowId);
-  if (query.status !== 'all') {
-    params.set('status', query.status);
-  }
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
-
-  try {
-    const res = await fetch(`${baseUrl}/api/v1/executions?${params.toString()}`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'X-N8N-API-KEY': apiKey,
+  const registry = await getResolvedMeridianRegistry(baseUrl, apiKey);
+  if (!registry.valid) {
+    return {
+      statusCode: 503,
+      body: {
+        ok: false,
+        configured: true,
+        code: 'REGISTRY_UNAVAILABLE' as const,
+        summary: emptySummary(),
+        executions: [] as N8nExecutionRecord[],
+        capturedErrors: [] as N8nExecutionRecord[],
+        workflows: [] as N8nWorkflowOption[],
+        pagination: {
+          limit: query.limit,
+          nextCursor: null,
+          hasMore: false,
+          totalCount: 0,
+        },
+        error: registry.error || 'Meridian Desk workflow registry could not be loaded.',
       },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+    };
+  }
 
-    const rawText = await res.text();
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
-    } catch {
-      parsed = null;
-    }
+  const workflowOptions = toWorkflowOptions(registry);
+  const capturedErrors = getCapturedErrorLogs(registry.allowedIds, registry.nameById, query);
 
-    if (res.status === 401 || res.status === 403) {
+  // Determine exact registered target workflow IDs — NEVER query unfiltered n8n executions.
+  let targetWorkflowIds: string[] = [];
+  if (query.workflowId) {
+    if (!registry.allowedIds.has(query.workflowId)) {
       return {
-        statusCode: 502,
+        statusCode: 200,
         body: {
-          ok: false,
+          ok: true,
           configured: true,
-          code: 'UNAUTHORIZED' as const,
-          summary: summarizeExecutions(capturedErrors),
+          summary: emptySummary(),
           executions: [] as N8nExecutionRecord[],
-          capturedErrors,
-          workflows,
-          pagination: { limit: query.limit, nextCursor: null, hasMore: false },
-          error: 'n8n rejected N8N_API_KEY. Verify your n8n API key on the server.',
+          capturedErrors: [] as N8nExecutionRecord[],
+          workflows: workflowOptions,
+          pagination: {
+            limit: query.limit,
+            nextCursor: null,
+            hasMore: false,
+            totalCount: 0,
+          },
+          unresolvedWorkflows: registry.unresolvedNames,
         },
       };
     }
-
-    if (!res.ok) {
+    targetWorkflowIds = [query.workflowId];
+  } else if (query.workflowName) {
+    const requestedNorm = normalizeWorkflowNameForExactMatch(query.workflowName);
+    const match = registry.workflows.find(
+      (wf) => wf.id && normalizeWorkflowNameForExactMatch(wf.name) === requestedNorm,
+    );
+    if (!match) {
       return {
-        statusCode: 502,
+        statusCode: 200,
         body: {
-          ok: false,
+          ok: true,
           configured: true,
-          code: 'N8N_UNAVAILABLE' as const,
-          summary: summarizeExecutions(capturedErrors),
+          summary: emptySummary(),
           executions: [] as N8nExecutionRecord[],
-          capturedErrors,
-          workflows,
-          pagination: { limit: query.limit, nextCursor: null, hasMore: false },
-          error:
-            (typeof parsed?.message === 'string' && redactSensitiveText(parsed.message, 400)) ||
-            `n8n executions API returned HTTP ${res.status}.`,
+          capturedErrors: [] as N8nExecutionRecord[],
+          workflows: workflowOptions,
+          pagination: {
+            limit: query.limit,
+            nextCursor: null,
+            hasMore: false,
+            totalCount: 0,
+          },
+          unresolvedWorkflows: registry.unresolvedNames,
         },
       };
     }
+    targetWorkflowIds = [match.id];
+  } else {
+    targetWorkflowIds = Array.from(registry.allowedIds);
+  }
 
-    const rawList = Array.isArray(parsed?.data) ? (parsed.data as Array<Record<string, unknown>>) : [];
-    const startMs =
-      query.startDate && !Number.isNaN(new Date(query.startDate).getTime())
-        ? new Date(query.startDate).getTime()
-        : null;
-    const endMs =
-      query.endDate && !Number.isNaN(new Date(query.endDate).getTime())
-        ? (() => {
-            const d = new Date(query.endDate);
-            if (/^\d{4}-\d{2}-\d{2}$/.test(query.endDate.trim())) {
-              d.setUTCHours(23, 59, 59, 999);
-            }
-            return d.getTime();
-          })()
-        : null;
-
-    const executions: N8nExecutionRecord[] = [];
-    for (const rawExec of rawList) {
-      const executionId =
-        typeof rawExec.id === 'string' || typeof rawExec.id === 'number'
-          ? String(rawExec.id)
-          : '';
-      if (!executionId) continue;
-      const workflowId =
-        typeof rawExec.workflowId === 'string' || typeof rawExec.workflowId === 'number'
-          ? String(rawExec.workflowId)
-          : '';
-      const workflowData =
-        rawExec.workflowData && typeof rawExec.workflowData === 'object'
-          ? (rawExec.workflowData as Record<string, unknown>)
-          : null;
-      const workflowName =
-        (typeof workflowData?.name === 'string' && workflowData.name.trim()) ||
-        workflowNameById.get(workflowId) ||
-        (workflowId ? `Workflow ${workflowId}` : 'Unknown Workflow');
-
-      if (
-        !resolvedWorkflowId &&
-        query.workflowName &&
-        workflowName.toLowerCase() !== query.workflowName.toLowerCase()
-      ) {
-        continue;
-      }
-
-      const startedAt = typeof rawExec.startedAt === 'string' ? rawExec.startedAt : '';
-      const stoppedAt = typeof rawExec.stoppedAt === 'string' ? rawExec.stoppedAt : '';
-      const ts = startedAt ? new Date(startedAt).getTime() : NaN;
-      if (startMs !== null && !Number.isNaN(ts) && ts < startMs) continue;
-      if (endMs !== null && !Number.isNaN(ts) && ts > endMs) continue;
-
-      const status = normalizeStatus(rawExec.status, rawExec.finished);
-      const captured = findCapturedErrorByExecutionId(executionId);
-      const extracted = extractExecutionError(rawExec);
-      const failedNode = extracted.failedNode || captured?.failedNode || '';
-      const errorSummary = (extracted.errorMessage || captured?.errorSummary || '').slice(0, 220);
-
-      executions.push({
-        executionId,
-        executionUrl: buildExecutionUrl(baseUrl, workflowId, executionId),
-        workflowId,
-        workflowName,
-        status,
-        rawStatus: typeof rawExec.status === 'string' ? rawExec.status : status,
-        startedAt,
-        stoppedAt,
-        durationMs: computeDurationMs(startedAt, stoppedAt),
-        failedNode,
-        errorSummary,
-        source: 'n8n_api',
-      });
-    }
-
-    const nextCursor =
-      typeof parsed?.nextCursor === 'string' && parsed.nextCursor.trim()
-        ? parsed.nextCursor.trim()
-        : null;
-
+  if (targetWorkflowIds.length === 0) {
     return {
       statusCode: 200,
       body: {
         ok: true,
         configured: true,
-        summary: summarizeExecutions(executions),
-        executions,
-        capturedErrors,
-        workflows,
+        summary: emptySummary(),
+        executions: [] as N8nExecutionRecord[],
+        capturedErrors: [] as N8nExecutionRecord[],
+        workflows: workflowOptions,
         pagination: {
           limit: query.limit,
-          nextCursor,
-          hasMore: Boolean(nextCursor),
+          nextCursor: null,
+          hasMore: false,
+          totalCount: 0,
         },
+        unresolvedWorkflows: registry.unresolvedNames,
       },
     };
-  } catch (err) {
-    clearTimeout(timer);
-    const timedOut = err instanceof Error && err.name === 'AbortError';
+  }
+
+  const { startMs, endMs } = parseDateBounds(query.startDate, query.endDate);
+  const fetchResults = await Promise.all(
+    targetWorkflowIds.map((wfId) =>
+      fetchExecutionsForRegisteredWorkflow({
+        baseUrl,
+        apiKey,
+        workflowId: wfId,
+        allowedIds: registry.allowedIds,
+        nameById: registry.nameById,
+        status: query.status,
+        startMs,
+        endMs,
+      }),
+    ),
+  );
+
+  const unauthorizedResult = fetchResults.find((r) => r.unauthorized);
+  if (unauthorizedResult) {
+    return {
+      statusCode: 502,
+      body: {
+        ok: false,
+        configured: true,
+        code: 'UNAUTHORIZED' as const,
+        summary: summarizeExecutions(capturedErrors),
+        executions: [] as N8nExecutionRecord[],
+        capturedErrors,
+        workflows: workflowOptions,
+        pagination: { limit: query.limit, nextCursor: null, hasMore: false, totalCount: 0 },
+        unresolvedWorkflows: registry.unresolvedNames,
+        error: unauthorizedResult.error,
+      },
+    };
+  }
+
+  const anySucceeded = fetchResults.some((r) => r.ok);
+  if (!anySucceeded) {
+    const firstErr = fetchResults.find((r) => !r.ok);
     return {
       statusCode: 502,
       body: {
@@ -697,20 +980,99 @@ export async function listN8nExecutions(query: z.infer<typeof n8nLogsQuerySchema
         summary: summarizeExecutions(capturedErrors),
         executions: [] as N8nExecutionRecord[],
         capturedErrors,
-        workflows,
-        pagination: { limit: query.limit, nextCursor: null, hasMore: false },
-        error: timedOut
-          ? 'Timed out while loading execution history from n8n.'
-          : 'Unable to reach the n8n REST API.',
+        workflows: workflowOptions,
+        pagination: { limit: query.limit, nextCursor: null, hasMore: false, totalCount: 0 },
+        unresolvedWorkflows: registry.unresolvedNames,
+        error: firstErr?.error || 'Unable to reach the n8n REST API.',
       },
     };
   }
+
+  // Merge, deduplicate, and re-verify strict allowlist membership.
+  const deduped = new Map<string, N8nExecutionRecord>();
+  for (const result of fetchResults) {
+    for (const rec of result.records) {
+      if (!registry.allowedIds.has(rec.workflowId)) continue;
+      if (!deduped.has(rec.executionId)) {
+        deduped.set(rec.executionId, rec);
+      }
+    }
+  }
+
+  const allFiltered = Array.from(deduped.values()).sort((a, b) => {
+    const tA = a.startedAt ? new Date(a.startedAt).getTime() : 0;
+    const tB = b.startedAt ? new Date(b.startedAt).getTime() : 0;
+    if (tB !== tA) return tB - tA;
+    const numA = Number(a.executionId);
+    const numB = Number(b.executionId);
+    if (Number.isFinite(numA) && Number.isFinite(numB) && numB !== numA) {
+      return numB - numA;
+    }
+    return b.executionId.localeCompare(a.executionId);
+  });
+
+  // Compute summary over the ENTIRE filtered Meridian Desk dataset, not just the visible page.
+  const summary = summarizeExecutions(allFiltered);
+  const offset = parseOffsetCursor(query.cursor);
+  const pageExecutions = allFiltered.slice(offset, offset + query.limit);
+  const nextOffset = offset + query.limit;
+  const hasMore = nextOffset < allFiltered.length;
+  const nextCursor = hasMore ? `offset:${nextOffset}` : null;
+
+  return {
+    statusCode: 200,
+    body: {
+      ok: true,
+      configured: true,
+      summary,
+      executions: pageExecutions,
+      capturedErrors,
+      workflows: workflowOptions,
+      pagination: {
+        limit: query.limit,
+        nextCursor,
+        hasMore,
+        totalCount: allFiltered.length,
+      },
+      unresolvedWorkflows: registry.unresolvedNames,
+    },
+  };
 }
 
 export async function getN8nExecutionDetails(executionId: string) {
   const apiKey = getN8nApiKey();
   const baseUrl = getN8nBaseUrl();
-  const captured = findCapturedErrorByExecutionId(executionId);
+
+  const preCheck = validateMeridianWorkflowRegistry();
+  if (!preCheck.valid) {
+    return {
+      statusCode: 503,
+      body: {
+        ok: false,
+        configured: Boolean(apiKey),
+        code: 'REGISTRY_UNAVAILABLE' as const,
+        error: preCheck.reason || 'Meridian Desk workflow registry could not be loaded.',
+      },
+    };
+  }
+
+  const registry = await getResolvedMeridianRegistry(
+    apiKey ? baseUrl : undefined,
+    apiKey || undefined,
+  );
+  if (!registry.valid) {
+    return {
+      statusCode: 503,
+      body: {
+        ok: false,
+        configured: Boolean(apiKey),
+        code: 'REGISTRY_UNAVAILABLE' as const,
+        error: registry.error || 'Meridian Desk workflow registry could not be loaded.',
+      },
+    };
+  }
+
+  const captured = findCapturedErrorByExecutionId(executionId, registry.allowedIds);
 
   if (!apiKey) {
     if (captured) {
@@ -757,6 +1119,7 @@ export async function getN8nExecutionDetails(executionId: string) {
           Accept: 'application/json',
           'X-N8N-API-KEY': apiKey,
         },
+        cache: 'no-store',
         signal: controller.signal,
       },
     );
@@ -775,7 +1138,7 @@ export async function getN8nExecutionDetails(executionId: string) {
           ok: false,
           configured: true,
           code: 'NOT_FOUND' as const,
-          error: 'Execution not found in n8n.',
+          error: 'Execution not found in Meridian Desk.',
         },
       };
     }
@@ -813,19 +1176,23 @@ export async function getN8nExecutionDetails(executionId: string) {
     const rawExec = (await res.json()) as Record<string, unknown>;
     const workflowId =
       typeof rawExec.workflowId === 'string' || typeof rawExec.workflowId === 'number'
-        ? String(rawExec.workflowId)
+        ? String(rawExec.workflowId).trim()
         : '';
-    const workflows = await fetchN8nWorkflows(baseUrl, apiKey);
-    const rawWorkflowData =
-      rawExec.workflowData && typeof rawExec.workflowData === 'object'
-        ? (rawExec.workflowData as Record<string, unknown>)
-        : null;
-    const workflowName: string =
-      (typeof rawWorkflowData?.name === 'string' && rawWorkflowData.name.trim()) ||
-      workflows.find((w) => w.id === workflowId)?.name ||
-      captured?.workflowName ||
-      (workflowId ? `Workflow ${workflowId}` : 'Unknown Workflow');
 
+    // Strict project-level isolation: never return execution details for another project.
+    if (!workflowId || !registry.allowedIds.has(workflowId)) {
+      return {
+        statusCode: 404,
+        body: {
+          ok: false,
+          configured: true,
+          code: 'NOT_FOUND' as const,
+          error: 'Execution not found in Meridian Desk.',
+        },
+      };
+    }
+
+    const workflowName = registry.nameById.get(workflowId) || `Workflow ${workflowId}`;
     const startedAt = typeof rawExec.startedAt === 'string' ? rawExec.startedAt : '';
     const stoppedAt = typeof rawExec.stoppedAt === 'string' ? rawExec.stoppedAt : '';
     const extracted = extractExecutionError(rawExec);

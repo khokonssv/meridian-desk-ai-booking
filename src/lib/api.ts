@@ -505,14 +505,23 @@ export async function fetchAdminAutomationLogs(
   const query = qs.toString();
   const response = await fetch(`/api/admin/automation-logs${query ? `?${query}` : ''}`, {
     method: 'GET',
+    cache: 'no-store',
     headers: {
       Accept: 'application/json',
+      'Cache-Control': 'no-cache',
       Authorization: `Bearer ${idToken}`,
     },
   });
 
   const data = (await response.json().catch(() => ({}))) as Partial<N8nAutomationLogsResponse>;
-  const emptySummary = { total: 0, successful: 0, failed: 0, running: 0, waiting: 0 };
+  const emptySummary = {
+    total: 0,
+    successful: 0,
+    failed: 0,
+    running: 0,
+    waiting: 0,
+    successRate: null,
+  };
   return {
     ok: Boolean(response.ok && data.ok !== false),
     configured: data.configured ?? response.status !== 503,
@@ -527,7 +536,9 @@ export async function fetchAdminAutomationLogs(
       limit: params.limit || 25,
       nextCursor: null,
       hasMore: false,
+      totalCount: 0,
     },
+    unresolvedWorkflows: Array.isArray(data.unresolvedWorkflows) ? data.unresolvedWorkflows : [],
     error:
       data.error ||
       (!response.ok ? `Failed to load automation logs (HTTP ${response.status}).` : undefined),
@@ -542,8 +553,10 @@ export async function fetchAdminExecutionDetail(
     `/api/admin/automation-logs/${encodeURIComponent(executionId)}`,
     {
       method: 'GET',
+      cache: 'no-store',
       headers: {
         Accept: 'application/json',
+        'Cache-Control': 'no-cache',
         Authorization: `Bearer ${idToken}`,
       },
     },

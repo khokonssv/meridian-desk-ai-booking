@@ -518,7 +518,8 @@ export interface N8nWorkflowOption {
   id: string;
   name: string;
   active?: boolean;
-  source: 'n8n' | 'known';
+  source: 'registry' | 'n8n' | 'known';
+  idSource?: 'verified' | 'env' | 'n8n_exact_name' | 'unresolved';
 }
 
 export interface N8nExecutionRecord {
@@ -549,12 +550,18 @@ export interface N8nExecutionSummary {
   failed: number;
   running: number;
   waiting: number;
+  successRate?: number | null;
 }
 
 export interface N8nAutomationLogsResponse {
   ok: boolean;
   configured: boolean;
-  code?: 'NOT_CONFIGURED' | 'UNAUTHORIZED' | 'N8N_UNAVAILABLE' | 'INVALID_CONFIG';
+  code?:
+    | 'NOT_CONFIGURED'
+    | 'UNAUTHORIZED'
+    | 'N8N_UNAVAILABLE'
+    | 'INVALID_CONFIG'
+    | 'REGISTRY_UNAVAILABLE';
   summary: N8nExecutionSummary;
   executions: N8nExecutionRecord[];
   capturedErrors: N8nExecutionRecord[];
@@ -563,14 +570,22 @@ export interface N8nAutomationLogsResponse {
     limit: number;
     nextCursor: string | null;
     hasMore: boolean;
+    totalCount?: number;
   };
+  unresolvedWorkflows?: string[];
   error?: string;
 }
 
 export interface N8nExecutionDetailResponse {
   ok: boolean;
   configured: boolean;
-  code?: 'NOT_CONFIGURED' | 'UNAUTHORIZED' | 'NOT_FOUND' | 'N8N_UNAVAILABLE' | 'INVALID_REQUEST';
+  code?:
+    | 'NOT_CONFIGURED'
+    | 'UNAUTHORIZED'
+    | 'NOT_FOUND'
+    | 'N8N_UNAVAILABLE'
+    | 'INVALID_REQUEST'
+    | 'REGISTRY_UNAVAILABLE';
   execution?: N8nExecutionDetail;
   error?: string;
 }
