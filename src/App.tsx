@@ -42,6 +42,7 @@ import {
   listTeamMembers,
   loadBusinessSettings,
   loadPublicSettings,
+  subscribeAppointments,
   subscribeDoctorMessages,
   subscribeDoctorMessagesForDoctor,
 } from './lib/dataService';
@@ -544,6 +545,28 @@ function AppShell() {
     });
     return unsub;
   }, [authReady, staffUserUid, emailVerified, route, staffUserRole, pushToast]);
+
+  // Real-time Appointments listener (Staff Portal only — blocks doctor accounts)
+  useEffect(() => {
+    if (
+      !authReady ||
+      !staffUserUid ||
+      !emailVerified ||
+      route !== '/admin' ||
+      (staffUserRole !== 'admin' && staffUserRole !== 'manager' && staffUserRole !== 'staff')
+    ) {
+      return;
+    }
+    const unsub = subscribeAppointments(
+      (rows) => {
+        setAppointments(rows);
+      },
+      (err) => {
+        console.warn('Appointments live sync error:', err.message);
+      },
+    );
+    return unsub;
+  }, [authReady, staffUserUid, emailVerified, route, staffUserRole]);
 
   // Real-time Staff <-> Doctor messages listener (Doctor Portal)
   const doctorUserUid = doctorUser?.uid || '';

@@ -494,6 +494,29 @@ export async function listAppointments(): Promise<AppointmentRecord[]> {
   }
 }
 
+export function subscribeAppointments(
+  onUpdate: (appointments: AppointmentRecord[]) => void,
+  onError?: (error: Error) => void,
+): () => void {
+  const path = 'appointments';
+  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onUpdate(snap.docs.map((d) => d.data() as AppointmentRecord));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    },
+  );
+}
+
 export async function listDoctorAppointments(doctorId: string): Promise<AppointmentRecord[]> {
   const cleanDoctorId = sanitizeString(doctorId, 128);
   if (!cleanDoctorId) return [];
