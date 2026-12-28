@@ -68,7 +68,11 @@ export function DashboardView({
     ).length + followups.filter((f) => !f.optOut && ['Scheduled', 'Pending'].includes(f.status)).length;
     const conversionRate =
       totalLeads > 0 ? Math.round((confirmedAppointments / totalLeads) * 1000) / 10 : 0;
-    const { rate: noShowRate } = getNoShowRate(appointments);
+    const {
+      completed: completedAppointments,
+      noShow: noShowAppointments,
+      rate: noShowRate,
+    } = getNoShowRate(appointments);
 
     return {
       totalLeads,
@@ -76,6 +80,8 @@ export function DashboardView({
       qualified,
       pendingAppointments,
       confirmedAppointments,
+      completedAppointments,
+      noShowAppointments,
       cancelledAppointments,
       followupsQueued,
       conversionRate,
@@ -127,8 +133,8 @@ export function DashboardView({
   if (loading) {
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-9 gap-4">
-          {Array.from({ length: 9 }).map((_, i) => (
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+          {Array.from({ length: 11 }).map((_, i) => (
             <div key={i} className="bg-white border border-slate-200 rounded-xl p-4 h-24 animate-pulse" />
           ))}
         </div>
@@ -143,13 +149,15 @@ export function DashboardView({
   return (
     <div className="space-y-6">
       {/* KPI Metrics Row — Strictly Calculated From Actual Firestore Records */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-9 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
         {[
           { label: 'Total Leads', value: metrics.totalLeads },
           { label: 'New Today', value: metrics.newToday },
           { label: 'Qualified', value: metrics.qualified },
           { label: 'Pending Appts', value: metrics.pendingAppointments },
           { label: 'Confirmed', value: metrics.confirmedAppointments },
+          { label: 'Completed', value: metrics.completedAppointments },
+          { label: 'No-show', value: metrics.noShowAppointments },
           { label: 'Cancelled', value: metrics.cancelledAppointments },
           { label: 'Follow-up Queue', value: metrics.followupsQueued },
           { label: 'Conversion Rate', value: `${metrics.conversionRate}%` },
