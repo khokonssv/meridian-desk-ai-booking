@@ -146,9 +146,16 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
             <div className="space-y-3">
               {selectedDayItems.map((appt) => (
                 <div key={appt.appointmentId} className="border border-slate-200 rounded-lg p-3.5 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-start justify-between gap-2">
                     <p className="text-sm font-medium text-slate-900">{appt.fullName}</p>
-                    <StatusLabel status={appt.status} />
+                    <div className="text-right shrink-0">
+                      <StatusLabel status={appt.status} />
+                      {appt.status === 'Rescheduled' && appt.bookingConfirmed ? (
+                        <p className="text-[11px] text-emerald-700 font-medium whitespace-nowrap">
+                          Confirmation: Confirmed
+                        </p>
+                      ) : null}
+                    </div>
                   </div>
                   <p className="text-xs text-slate-600">
                     {appt.service} · {appt.preferredTime} ({appt.timezone})

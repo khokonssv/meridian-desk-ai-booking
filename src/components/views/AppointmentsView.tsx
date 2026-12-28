@@ -189,7 +189,10 @@ export function AppointmentsView({
     setSaving(true);
     try {
       const assignedDoc = doctors.find((d) => d.doctorId === editDoctorId);
-      const confirmed = editStatus === 'Confirmed' && editEventId.trim().length > 0;
+      const confirmed =
+        Boolean(editEventId.trim()) &&
+        (editStatus === 'Confirmed' ||
+          (editStatus === 'Rescheduled' && Boolean(selected.bookingConfirmed)));
       await updateAppointment(selected.appointmentId, {
         status: editStatus,
         calendarEventId: editEventId.trim(),
@@ -361,7 +364,14 @@ export function AppointmentsView({
                         {formatIsoDateDisplay(appt.preferredDate)} · {appt.preferredTime}
                       </td>
                       <td className="py-3 px-4">
-                        <StatusLabel status={appt.status} />
+                        <div className="space-y-0.5">
+                          <StatusLabel status={appt.status} />
+                          {appt.status === 'Rescheduled' && appt.bookingConfirmed ? (
+                            <p className="text-[11px] text-emerald-700 font-medium whitespace-nowrap">
+                              Confirmation: Confirmed
+                            </p>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="py-3 px-4 font-mono-data text-xs text-slate-500">
                         {appt.calendarEventId ? (
@@ -438,7 +448,12 @@ export function AppointmentsView({
                       key={a.appointmentId}
                       type="button"
                       onClick={() => openDetail(a)}
-                      className="w-full text-left px-1.5 py-1 rounded bg-slate-100 hover:bg-blue-50 text-[11px] truncate cursor-pointer"
+                      title={`${a.status}${a.status === 'Rescheduled' && a.bookingConfirmed ? ' · Confirmation: Confirmed' : ''}`}
+                      className={`w-full text-left px-1.5 py-1 rounded text-[11px] truncate cursor-pointer ${
+                        a.status === 'Rescheduled'
+                          ? 'bg-amber-50 hover:bg-amber-100/80'
+                          : 'bg-slate-100 hover:bg-blue-50'
+                      }`}
                     >
                       <span className="font-medium text-slate-900">{a.preferredTime}</span>{' '}
                       <span className="text-slate-600">{a.fullName}</span>
@@ -464,6 +479,23 @@ export function AppointmentsView({
                 <p className="text-[11px] font-mono-data text-slate-400 mt-0.5">
                   Lead ID: {selected.leadId}
                 </p>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] mt-1.5">
+                  <span className="text-slate-500">
+                    Appointment: <StatusLabel status={selected.status} />
+                  </span>
+                  <span className="text-slate-500">
+                    Patient Confirmation:{' '}
+                    <span
+                      className={
+                        selected.bookingConfirmed
+                          ? 'text-emerald-700 font-medium'
+                          : 'text-amber-700 font-medium'
+                      }
+                    >
+                      {selected.bookingConfirmed ? 'Confirmed' : 'Pending'}
+                    </span>
+                  </span>
+                </div>
               </div>
               <button
                 type="button"
@@ -474,7 +506,9 @@ export function AppointmentsView({
               </button>
             </div>
 
-            {selected.status !== 'Confirmed' && selected.status !== 'Cancelled' ? (
+            {selected.status !== 'Confirmed' &&
+            selected.status !== 'Cancelled' &&
+            !(selected.bookingConfirmed && selected.calendarEventId) ? (
               <button
                 type="button"
                 disabled={booking}

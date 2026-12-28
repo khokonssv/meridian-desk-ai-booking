@@ -240,10 +240,16 @@ export function DoctorPortalView({
   const nextPatient = upcomingAppointments[0] || null;
 
   const kpis = useMemo(() => {
-    const pending = appointments.filter((a) =>
-      ['Requested', 'Pending Confirmation', 'Rescheduled'].includes(a.status),
+    const pending = appointments.filter(
+      (a) =>
+        ['Requested', 'Pending Confirmation'].includes(a.status) ||
+        (a.status === 'Rescheduled' && !a.bookingConfirmed),
     ).length;
-    const confirmed = appointments.filter((a) => a.status === 'Confirmed').length;
+    const confirmed = appointments.filter(
+      (a) =>
+        a.status === 'Confirmed' ||
+        (a.status === 'Rescheduled' && Boolean(a.bookingConfirmed)),
+    ).length;
     return {
       todayCount: todayAppointments.length,
       upcomingCount: upcomingAppointments.length,

@@ -299,10 +299,13 @@ export function DoctorDashboardView({
       if (appt.doctorId && map.has(appt.doctorId)) {
         const entry = map.get(appt.doctorId)!;
         entry.appointments += 1;
-        if (['Requested', 'Pending Confirmation', 'Rescheduled'].includes(appt.status)) {
+        if (
+          ['Requested', 'Pending Confirmation'].includes(appt.status) ||
+          (appt.status === 'Rescheduled' && !appt.bookingConfirmed)
+        ) {
           entry.pending += 1;
         }
-        if (appt.status === 'Confirmed' && appt.bookingConfirmed) {
+        if ((appt.status === 'Confirmed' || appt.status === 'Rescheduled') && appt.bookingConfirmed) {
           entry.confirmed += 1;
         }
         if (appt.preferredDate === todayIso && appt.status !== 'Cancelled') {
@@ -471,11 +474,13 @@ export function DoctorDashboardView({
   }
 
   const summaryKpis = useMemo(() => {
-    const pending = scopedAppointments.filter((a) =>
-      ['Requested', 'Pending Confirmation', 'Rescheduled'].includes(a.status),
+    const pending = scopedAppointments.filter(
+      (a) =>
+        ['Requested', 'Pending Confirmation'].includes(a.status) ||
+        (a.status === 'Rescheduled' && !a.bookingConfirmed),
     ).length;
     const confirmed = scopedAppointments.filter(
-      (a) => a.status === 'Confirmed' && a.bookingConfirmed,
+      (a) => (a.status === 'Confirmed' || a.status === 'Rescheduled') && a.bookingConfirmed,
     ).length;
     const todayCount = scopedAppointments.filter(
       (a) => a.preferredDate === todayIso && a.status !== 'Cancelled',
@@ -1096,7 +1101,10 @@ export function DoctorDashboardView({
     setSavingAppt(true);
     try {
       const assignedDoc = doctors.find((d) => d.doctorId === apptDoctorId);
-      const confirmed = apptStatus === 'Confirmed' && apptEventId.trim().length > 0;
+      const confirmed =
+        Boolean(apptEventId.trim()) &&
+        (apptStatus === 'Confirmed' ||
+          (apptStatus === 'Rescheduled' && Boolean(selectedAppt.bookingConfirmed)));
 
       await updateAppointment(selectedAppt.appointmentId, {
         status: apptStatus,
@@ -2312,7 +2320,9 @@ export function DoctorDashboardView({
               </a>
             ) : null}
 
-            {selectedAppt.status !== 'Confirmed' && selectedAppt.status !== 'Cancelled' ? (
+            {selectedAppt.status !== 'Confirmed' &&
+            selectedAppt.status !== 'Cancelled' &&
+            !(selectedAppt.bookingConfirmed && selectedAppt.calendarEventId) ? (
               <button
                 type="button"
                 disabled={bookingCalendar}

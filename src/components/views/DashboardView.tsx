@@ -53,11 +53,13 @@ export function DashboardView({
     const qualified = leads.filter((l) =>
       ['Qualified', 'Appointment Requested', 'Booked'].includes(l.status),
     ).length;
-    const pendingAppointments = appointments.filter((a) =>
-      ['Requested', 'Pending Confirmation', 'Rescheduled'].includes(a.status),
+    const pendingAppointments = appointments.filter(
+      (a) =>
+        ['Requested', 'Pending Confirmation'].includes(a.status) ||
+        (a.status === 'Rescheduled' && !a.bookingConfirmed),
     ).length;
     const confirmedAppointments = appointments.filter(
-      (a) => a.status === 'Confirmed' && a.bookingConfirmed,
+      (a) => (a.status === 'Confirmed' || a.status === 'Rescheduled') && a.bookingConfirmed,
     ).length;
     const cancelledAppointments = appointments.filter((a) => a.status === 'Cancelled').length;
     const followupsQueued = leads.filter(
@@ -330,7 +332,14 @@ export function DashboardView({
                         <p className="text-[11px] text-blue-700 mt-0.5">{appt.doctorName}</p>
                       ) : null}
                     </div>
-                    <StatusLabel status={appt.status} />
+                    <div className="text-right shrink-0">
+                      <StatusLabel status={appt.status} />
+                      {appt.status === 'Rescheduled' && appt.bookingConfirmed ? (
+                        <p className="text-[11px] text-emerald-700 font-medium whitespace-nowrap">
+                          Confirmed
+                        </p>
+                      ) : null}
+                    </div>
                   </div>
                 ))
               )}
@@ -404,11 +413,13 @@ export function DashboardView({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-100">
             {doctors.map((doc) => {
               const docAppts = appointments.filter((a) => a.doctorId === doc.doctorId);
-              const pendingCount = docAppts.filter((a) =>
-                ['Requested', 'Pending Confirmation', 'Rescheduled'].includes(a.status),
+              const pendingCount = docAppts.filter(
+                (a) =>
+                  ['Requested', 'Pending Confirmation'].includes(a.status) ||
+                  (a.status === 'Rescheduled' && !a.bookingConfirmed),
               ).length;
               const confirmedCount = docAppts.filter(
-                (a) => a.status === 'Confirmed' && a.bookingConfirmed,
+                (a) => (a.status === 'Confirmed' || a.status === 'Rescheduled') && a.bookingConfirmed,
               ).length;
               const leadCount = leads.filter((l) => l.doctorId === doc.doctorId).length;
               return (

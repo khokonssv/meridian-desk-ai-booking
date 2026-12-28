@@ -662,6 +662,7 @@ export async function syncAcceptedProposalToFirestore(input: {
     600,
   );
   const confirmed = effectiveEventId.length > 0;
+  const preserveConfirmed = Boolean(confirmed && (existing.bookingConfirmed || confirmed));
   const safeTimezone = sanitizeString(slotParts.timeZone, 80);
 
   await updateAppointment(existing.appointmentId, {
@@ -672,8 +673,8 @@ export async function syncAcceptedProposalToFirestore(input: {
     endAt,
     calendarEventId: effectiveEventId,
     calendarEventUrl: effectiveEventUrl,
-    status: confirmed ? 'Confirmed' : 'Rescheduled',
-    bookingConfirmed: confirmed,
+    status: 'Rescheduled',
+    bookingConfirmed: preserveConfirmed,
   });
 
   if (existing.leadId) {
