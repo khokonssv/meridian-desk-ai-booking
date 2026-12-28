@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { parseTimeToMinutes } from '../../lib/doctorAvailability';
 import { formatDateTime, formatIsoDateDisplay, getTodayIso } from '../../lib/formatters';
-import { StatusLabel } from '../StatusLabel';
+import { AppointmentStatusSlot, StatusLabel } from '../StatusLabel';
 import type { AppointmentRecord, AppointmentStatus, IntegrationStatus } from '../../types';
 
 interface Props {
@@ -510,13 +510,12 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
                     </p>
                   </div>
                 </div>
-                <div className="flex sm:flex-col items-center sm:items-end gap-2 sm:gap-0.5 shrink-0 pl-24 sm:pl-0">
-                  <StatusLabel status={appt.status} />
-                  {appt.status === 'Rescheduled' && appt.bookingConfirmed ? (
-                    <span className="text-[11px] text-emerald-700 font-medium whitespace-nowrap">
-                      Confirmation: Confirmed
-                    </span>
-                  ) : null}
+                <div className="shrink-0 pl-24 sm:pl-0">
+                  <AppointmentStatusSlot
+                    status={appt.status}
+                    bookingConfirmed={Boolean(appt.bookingConfirmed)}
+                    align="right"
+                  />
                 </div>
               </button>
             ))}
@@ -613,13 +612,12 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
                       </p>
                     </div>
                   </div>
-                  <div className="text-right shrink-0 space-y-0.5">
-                    <StatusLabel status={appt.status} />
-                    {appt.status === 'Rescheduled' && appt.bookingConfirmed ? (
-                      <p className="text-[11px] text-emerald-700 font-medium whitespace-nowrap">
-                        Confirmation: Confirmed
-                      </p>
-                    ) : null}
+                  <div className="shrink-0">
+                    <AppointmentStatusSlot
+                      status={appt.status}
+                      bookingConfirmed={Boolean(appt.bookingConfirmed)}
+                      align="right"
+                    />
                   </div>
                 </button>
               ))}

@@ -11,7 +11,7 @@ import {
 } from '../../lib/dataService';
 import { buildDeterministicSlotId } from '../../lib/doctorAvailability';
 import { buildSlotIsoRange, formatDateTime, formatIsoDateDisplay, generateId } from '../../lib/formatters';
-import { StatusLabel } from '../StatusLabel';
+import { AppointmentStatusSlot, StatusLabel } from '../StatusLabel';
 import type { AppointmentRecord, AppointmentStatus, DoctorRecord, UserRole } from '../../types';
 
 const APPT_STATUSES: AppointmentStatus[] = [
@@ -363,15 +363,11 @@ export function AppointmentsView({
                       <td className="py-3 px-4 text-xs text-slate-700 tabular-nums whitespace-nowrap">
                         {formatIsoDateDisplay(appt.preferredDate)} · {appt.preferredTime}
                       </td>
-                      <td className="py-3 px-4">
-                        <div className="space-y-0.5">
-                          <StatusLabel status={appt.status} />
-                          {appt.status === 'Rescheduled' && appt.bookingConfirmed ? (
-                            <p className="text-[11px] text-emerald-700 font-medium whitespace-nowrap">
-                              Confirmation: Confirmed
-                            </p>
-                          ) : null}
-                        </div>
+                      <td className="py-2.5 px-4">
+                        <AppointmentStatusSlot
+                          status={appt.status}
+                          bookingConfirmed={Boolean(appt.bookingConfirmed)}
+                        />
                       </td>
                       <td className="py-3 px-4 font-mono-data text-xs text-slate-500">
                         {appt.calendarEventId ? (
