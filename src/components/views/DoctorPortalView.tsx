@@ -51,6 +51,10 @@ import {
 } from '../../lib/formatters';
 import { compressDoctorAvatar, getDoctorInitials } from '../../lib/imageUtils';
 import { StatusLabel } from '../StatusLabel';
+import {
+  canTransitionAppointmentStatus,
+  isAttendanceStatus,
+} from '../../lib/appointmentStatus';
 import { ClinicDatePicker } from '../ui/ClinicDatePicker';
 import { ClinicSelect } from '../ui/ClinicSelect';
 import type {
@@ -118,6 +122,8 @@ const DOCTOR_APPT_STATUSES: AppointmentStatus[] = [
   'Confirmed',
   'Rescheduled',
   'Cancelled',
+  'Completed',
+  'No-show',
 ];
 
 function isSafeExternalUrl(raw: string): boolean {
@@ -230,7 +236,13 @@ export function DoctorPortalView({
 
   const upcomingAppointments = useMemo(() => {
     return appointments
-      .filter((a) => a.preferredDate >= todayIso && a.status !== 'Cancelled')
+      .filter(
+        (a) =>
+          a.preferredDate >= todayIso &&
+          a.status !== 'Cancelled' &&
+          a.status !== 'Completed' &&
+          a.status !== 'No-show',
+      )
       .sort((a, b) => {
         if (a.preferredDate !== b.preferredDate) return a.preferredDate.localeCompare(b.preferredDate);
         return (parseTimeToMinutes(a.preferredTime) ?? 0) - (parseTimeToMinutes(b.preferredTime) ?? 0);
@@ -330,6 +342,11 @@ export function DoctorPortalView({
     if (!selectedAppt) return;
     if (selectedAppt.status === 'Cancelled') {
       onToast('info', 'Cancelled visit', 'Cancelled appointments are read-only for doctors.');
+      return;
+    }
+    const transition = canTransitionAppointmentStatus(selectedAppt, drawerApptStatus, 'doctor');
+    if (!transition.allowed) {
+      onToast('error', 'Status change not allowed', transition.reason);
       return;
     }
     setSavingAppt(true);
@@ -1917,8 +1934,35 @@ export function DoctorPortalView({
                   value={drawerApptStatus}
                   disabled={selectedAppt.status === 'Cancelled'}
                   onChange={(val) => setDrawerApptStatus(val as AppointmentStatus)}
-                  options={DOCTOR_APPT_STATUSES.map((s) => ({ value: s, label: s }))}
+                  options={DOCTOR_APPT_STATUSES.map((s) => {
+                    const check = canTransitionAppointmentStatus(selectedAppt, s, 'doctor');
+                    return {
+                      value: s,
+                      label: s,
+                      disabled: !check.allowed,
+                      description: !check.allowed ? check.reason : undefined,
+                    };
+                  })}
                 />
+                {(() => {
+                  const completedCheck = canTransitionAppointmentStatus(selectedAppt, 'Completed', 'doctor');
+                  if (
+                    selectedAppt.status !== 'Cancelled' &&
+                    !isAttendanceStatus(selectedAppt.status) &&
+                    !completedCheck.allowed &&
+                    completedCheck.reason
+                  ) {
+                    return <p className="text-[11px] text-[#596B70] mt-1">{completedCheck.reason}</p>;
+                  }
+                  if (isAttendanceStatus(selectedAppt.status)) {
+                    return (
+                      <p className="text-[11px] text-[#596B70] mt-1">
+                        You can switch between Completed and No-show. Only an admin can revert to another status.
+                      </p>
+                    );
+                  }
+                  return null;
+                })()}
               </div>
 
               <div className="space-y-1.5">

@@ -12,6 +12,7 @@ import {
 } from 'recharts';
 import { ArrowRight, ExternalLink, Plus } from 'lucide-react';
 import { StatusLabel } from '../StatusLabel';
+import { getNoShowRate } from '../../lib/appointmentStatus';
 import { formatDateTime, formatIsoDateDisplay, isSameLocalDay, toMillis } from '../../lib/formatters';
 import type {
   AppointmentRecord,
@@ -67,6 +68,7 @@ export function DashboardView({
     ).length + followups.filter((f) => !f.optOut && ['Scheduled', 'Pending'].includes(f.status)).length;
     const conversionRate =
       totalLeads > 0 ? Math.round((confirmedAppointments / totalLeads) * 1000) / 10 : 0;
+    const { rate: noShowRate } = getNoShowRate(appointments);
 
     return {
       totalLeads,
@@ -77,6 +79,7 @@ export function DashboardView({
       cancelledAppointments,
       followupsQueued,
       conversionRate,
+      noShowRate,
     };
   }, [leads, appointments, followups]);
 
@@ -112,15 +115,20 @@ export function DashboardView({
 
   const recentLeads = leads.slice(0, 5);
   const upcomingAppointments = appointments
-    .filter((a) => a.status !== 'Cancelled')
+    .filter(
+      (a) =>
+        a.status !== 'Cancelled' &&
+        a.status !== 'Completed' &&
+        a.status !== 'No-show',
+    )
     .slice(0, 5);
   const recentLogs = logs.slice(0, 5);
 
   if (loading) {
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-4">
-          {Array.from({ length: 8 }).map((_, i) => (
+        <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-9 gap-4">
+          {Array.from({ length: 9 }).map((_, i) => (
             <div key={i} className="bg-white border border-slate-200 rounded-xl p-4 h-24 animate-pulse" />
           ))}
         </div>
@@ -135,7 +143,7 @@ export function DashboardView({
   return (
     <div className="space-y-6">
       {/* KPI Metrics Row — Strictly Calculated From Actual Firestore Records */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-9 gap-4">
         {[
           { label: 'Total Leads', value: metrics.totalLeads },
           { label: 'New Today', value: metrics.newToday },
@@ -145,6 +153,10 @@ export function DashboardView({
           { label: 'Cancelled', value: metrics.cancelledAppointments },
           { label: 'Follow-up Queue', value: metrics.followupsQueued },
           { label: 'Conversion Rate', value: `${metrics.conversionRate}%` },
+          {
+            label: 'No-show Rate',
+            value: metrics.noShowRate === null ? '—' : `${metrics.noShowRate}%`,
+          },
         ].map((item) => (
           <div key={item.label} className="bg-white border border-slate-200 rounded-xl p-4">
             <p className="text-xs text-slate-500">{item.label}</p>

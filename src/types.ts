@@ -11,7 +11,9 @@ export type AppointmentStatus =
   | 'Pending Confirmation'
   | 'Confirmed'
   | 'Rescheduled'
-  | 'Cancelled';
+  | 'Cancelled'
+  | 'Completed'
+  | 'No-show';
 
 export type FollowupStatus =
   | 'Scheduled'

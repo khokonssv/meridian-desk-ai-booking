@@ -5,10 +5,13 @@ export function statusTextClass(status: string): string {
     case 'Success':
     case 'Synced':
     case 'Sent':
-    case 'Completed':
     case 'Qualified':
     case 'Accepted':
       return 'text-emerald-700 font-medium';
+    case 'Completed':
+      return 'text-teal-700 font-medium';
+    case 'No-show':
+      return 'text-slate-700 font-medium';
     case 'Appointment Requested':
     case 'Pending Confirmation':
     case 'Pending':
@@ -42,11 +45,20 @@ function appointmentSlotTheme(status: string): { surface: string; label: string 
   switch (status) {
     case 'Booked':
     case 'Confirmed':
-    case 'Completed':
     case 'Accepted':
       return {
         surface: 'bg-emerald-50/75',
         label: 'text-emerald-800',
+      };
+    case 'Completed':
+      return {
+        surface: 'bg-teal-50/85',
+        label: 'text-teal-800',
+      };
+    case 'No-show':
+      return {
+        surface: 'bg-slate-100',
+        label: 'text-slate-800',
       };
     case 'Rescheduled':
     case 'Pending Confirmation':
@@ -83,6 +95,12 @@ function appointmentSlotSubtitle(
   if (status === 'Cancelled' || status === 'Canceled') {
     return { text: 'No longer active', className: 'text-slate-600' };
   }
+  if (status === 'Completed') {
+    return { text: 'Visit completed', className: 'text-teal-700 font-medium' };
+  }
+  if (status === 'No-show') {
+    return { text: 'Patient did not attend', className: 'text-slate-600 font-medium' };
+  }
   if (status === 'Rescheduled') {
     return bookingConfirmed
       ? { text: 'Patient confirmed', className: 'text-emerald-700 font-medium' }
@@ -92,11 +110,6 @@ function appointmentSlotSubtitle(
     return bookingConfirmed
       ? { text: 'Patient confirmed', className: 'text-emerald-700' }
       : { text: 'Awaiting confirmation', className: 'text-amber-800' };
-  }
-  if (status === 'Completed') {
-    return bookingConfirmed
-      ? { text: 'Patient confirmed', className: 'text-slate-600' }
-      : { text: 'Visit completed', className: 'text-slate-600' };
   }
   return bookingConfirmed
     ? { text: 'Patient confirmed', className: 'text-emerald-700' }

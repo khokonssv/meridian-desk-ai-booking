@@ -27,6 +27,8 @@ type CalendarFilter = 'All' | AppointmentStatus;
 
 const STATUS_DOT: Record<AppointmentStatus, string> = {
   Confirmed: 'bg-emerald-500',
+  Completed: 'bg-teal-600',
+  'No-show': 'bg-slate-500',
   Rescheduled: 'bg-amber-500',
   'Pending Confirmation': 'bg-amber-400',
   Requested: 'bg-blue-500',
@@ -35,6 +37,8 @@ const STATUS_DOT: Record<AppointmentStatus, string> = {
 
 const SLOT_SURFACE: Record<AppointmentStatus, string> = {
   Confirmed: 'bg-emerald-50/75 hover:bg-emerald-100/80 border-emerald-200/70 text-emerald-950',
+  Completed: 'bg-teal-50/85 hover:bg-teal-100/85 border-teal-200/80 text-teal-950',
+  'No-show': 'bg-slate-100 hover:bg-slate-200/80 border-slate-300/80 text-slate-800',
   Rescheduled: 'bg-amber-50/85 hover:bg-amber-100/85 border-amber-200/80 text-amber-950',
   'Pending Confirmation': 'bg-amber-50/70 hover:bg-amber-100/70 border-amber-200/60 text-amber-950',
   Requested: 'bg-blue-50/75 hover:bg-blue-100/75 border-blue-200/70 text-blue-950',
@@ -145,14 +149,18 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
     let confirmed = 0;
     let rescheduled = 0;
     let pending = 0;
+    let completed = 0;
+    let noShow = 0;
     for (const appt of appointments) {
       if (!appt.preferredDate?.startsWith(monthPrefix)) continue;
       total += 1;
       if (appt.status === 'Confirmed') confirmed += 1;
       else if (appt.status === 'Rescheduled') rescheduled += 1;
+      else if (appt.status === 'Completed') completed += 1;
+      else if (appt.status === 'No-show') noShow += 1;
       else if (appt.status === 'Requested' || appt.status === 'Pending Confirmation') pending += 1;
     }
-    return { total, confirmed, rescheduled, pending };
+    return { total, confirmed, rescheduled, pending, completed, noShow };
   }, [appointments, monthPrefix]);
 
   const selectedDayItems = useMemo(
@@ -244,6 +252,8 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
     { id: 'Confirmed', label: 'Confirmed' },
     { id: 'Rescheduled', label: 'Rescheduled' },
     { id: 'Requested', label: 'Requested' },
+    { id: 'Completed', label: 'Completed' },
+    { id: 'No-show', label: 'No-show' },
     { id: 'Cancelled', label: 'Cancelled' },
   ];
 
@@ -267,6 +277,18 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
                 <>
                   <span aria-hidden="true"> · </span>
                   <span className="text-blue-700 font-medium">{monthStats.pending} pending</span>
+                </>
+              ) : null}
+              {monthStats.completed > 0 ? (
+                <>
+                  <span aria-hidden="true"> · </span>
+                  <span className="text-teal-700 font-medium">{monthStats.completed} completed</span>
+                </>
+              ) : null}
+              {monthStats.noShow > 0 ? (
+                <>
+                  <span aria-hidden="true"> · </span>
+                  <span className="text-slate-700 font-medium">{monthStats.noShow} no-show</span>
                 </>
               ) : null}
             </p>
@@ -441,6 +463,8 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
               { label: 'Confirmed', dot: 'bg-emerald-500' },
               { label: 'Rescheduled', dot: 'bg-amber-500' },
               { label: 'Requested', dot: 'bg-blue-500' },
+              { label: 'Completed', dot: 'bg-teal-600' },
+              { label: 'No-show', dot: 'bg-slate-500' },
               { label: 'Cancelled', dot: 'bg-red-500' },
             ] as const
           ).map((item) => (

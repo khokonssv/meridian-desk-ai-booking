@@ -555,7 +555,7 @@ export interface AcceptedProposalSyncResult {
   preferredDate?: string;
   preferredTime?: string;
   timeZone?: string;
-  reason?: 'not_found' | 'invalid_timestamp';
+  reason?: 'not_found' | 'invalid_timestamp' | 'terminal_status';
 }
 
 export function extractDateTimeInZone(
@@ -637,9 +637,12 @@ export async function syncAcceptedProposalToFirestore(input: {
   if (!existing && targetLeadId) {
     const leadMatches = appointments.filter((a) => (a.leadId || '').trim() === targetLeadId);
     existing =
-      leadMatches.find((a) => a.status !== 'Cancelled') ||
-      leadMatches[0] ||
-      undefined;
+      leadMatches.find(
+        (a) =>
+          a.status !== 'Cancelled' &&
+          a.status !== 'Completed' &&
+          a.status !== 'No-show',
+      ) || undefined;
   }
 
   if (!existing) {
@@ -650,6 +653,19 @@ export async function syncAcceptedProposalToFirestore(input: {
       preferredTime: slotParts.preferredTime,
       timeZone: slotParts.timeZone,
       reason: 'not_found',
+    };
+  }
+
+  if (existing.status === 'Completed' || existing.status === 'No-show') {
+    return {
+      synced: false,
+      appointmentUpdated: false,
+      appointmentId: existing.appointmentId,
+      leadId: existing.leadId,
+      preferredDate: existing.preferredDate,
+      preferredTime: existing.preferredTime,
+      timeZone: existing.timezone,
+      reason: 'terminal_status',
     };
   }
 

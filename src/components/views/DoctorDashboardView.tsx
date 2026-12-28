@@ -76,6 +76,10 @@ import {
 } from '../../lib/formatters';
 import { compressDoctorAvatar, getDoctorInitials } from '../../lib/imageUtils';
 import { StatusLabel } from '../StatusLabel';
+import {
+  canTransitionAppointmentStatus,
+  isAttendanceStatus,
+} from '../../lib/appointmentStatus';
 import { ClinicDatePicker } from '../ui/ClinicDatePicker';
 import { ClinicSelect } from '../ui/ClinicSelect';
 import type {
@@ -136,6 +140,8 @@ const APPT_STATUSES: AppointmentStatus[] = [
   'Confirmed',
   'Rescheduled',
   'Cancelled',
+  'Completed',
+  'No-show',
 ];
 
 export function DoctorDashboardView({
@@ -1089,6 +1095,13 @@ export function DoctorDashboardView({
 
   async function handleSaveAppt() {
     if (!selectedAppt) return;
+
+    const transition = canTransitionAppointmentStatus(selectedAppt, apptStatus, userRole);
+    if (!transition.allowed) {
+      onToast('error', 'Status change not allowed', transition.reason);
+      return;
+    }
+
     if (apptStatus === 'Confirmed' && !apptEventId.trim()) {
       onToast(
         'error',
@@ -1101,46 +1114,56 @@ export function DoctorDashboardView({
     setSavingAppt(true);
     try {
       const assignedDoc = doctors.find((d) => d.doctorId === apptDoctorId);
-      const confirmed =
-        Boolean(apptEventId.trim()) &&
-        (apptStatus === 'Confirmed' ||
-          (apptStatus === 'Rescheduled' && Boolean(selectedAppt.bookingConfirmed)));
+      const attendanceUpdate = isAttendanceStatus(apptStatus);
+      const effectiveEventId = attendanceUpdate
+        ? selectedAppt.calendarEventId || ''
+        : apptEventId.trim();
+      const effectiveEventUrl = attendanceUpdate
+        ? selectedAppt.calendarEventUrl || ''
+        : apptEventUrl.trim();
+      const confirmed = attendanceUpdate
+        ? Boolean(selectedAppt.bookingConfirmed)
+        : Boolean(effectiveEventId) &&
+          (apptStatus === 'Confirmed' ||
+            (apptStatus === 'Rescheduled' && Boolean(selectedAppt.bookingConfirmed)));
 
       await updateAppointment(selectedAppt.appointmentId, {
         status: apptStatus,
-        calendarEventId: apptEventId.trim(),
-        calendarEventUrl: apptEventUrl.trim(),
+        calendarEventId: effectiveEventId,
+        calendarEventUrl: effectiveEventUrl,
         bookingConfirmed: confirmed,
         notes: apptNotes.trim(),
         doctorId: assignedDoc?.doctorId || '',
         doctorName: assignedDoc?.name || '',
       });
 
-      // Keep linked lead's doctor assignment in sync
-      if ((assignedDoc?.doctorId || '') !== (selectedAppt.doctorId || '')) {
-        await updateLead(selectedAppt.leadId, {
-          doctorId: assignedDoc?.doctorId || '',
-          doctorName: assignedDoc?.name || '',
-        }).catch(() => null);
-      }
+      if (!attendanceUpdate) {
+        // Keep linked lead's doctor assignment in sync
+        if ((assignedDoc?.doctorId || '') !== (selectedAppt.doctorId || '')) {
+          await updateLead(selectedAppt.leadId, {
+            doctorId: assignedDoc?.doctorId || '',
+            doctorName: assignedDoc?.name || '',
+          }).catch(() => null);
+        }
 
-      if (confirmed) {
-        await updateLead(selectedAppt.leadId, {
-          status: 'Booked',
-          followUpOptOut: true,
-          followupQueueStatus: 'stopped',
-        }).catch(() => null);
-        await stopFollowupViaN8n({ leadId: selectedAppt.leadId, optedOut: true }).catch(() => null);
-      }
+        if (confirmed) {
+          await updateLead(selectedAppt.leadId, {
+            status: 'Booked',
+            followUpOptOut: true,
+            followupQueueStatus: 'stopped',
+          }).catch(() => null);
+          await stopFollowupViaN8n({ leadId: selectedAppt.leadId, optedOut: true }).catch(() => null);
+        }
 
-      // Release doctor slot if cancelled
-      if (apptStatus === 'Cancelled' && selectedAppt.doctorId && selectedAppt.preferredDate && selectedAppt.preferredTime) {
-        const slotId = buildDeterministicSlotId(
-          selectedAppt.doctorId,
-          selectedAppt.preferredDate,
-          selectedAppt.preferredTime,
-        );
-        await deleteDoctorSlot(slotId).catch(() => null);
+        // Release doctor slot if cancelled
+        if (apptStatus === 'Cancelled' && selectedAppt.doctorId && selectedAppt.preferredDate && selectedAppt.preferredTime) {
+          const slotId = buildDeterministicSlotId(
+            selectedAppt.doctorId,
+            selectedAppt.preferredDate,
+            selectedAppt.preferredTime,
+          );
+          await deleteDoctorSlot(slotId).catch(() => null);
+        }
       }
 
       onToast('success', 'Patient appointment updated');
@@ -2322,6 +2345,7 @@ export function DoctorDashboardView({
 
             {selectedAppt.status !== 'Confirmed' &&
             selectedAppt.status !== 'Cancelled' &&
+            !isAttendanceStatus(selectedAppt.status) &&
             !(selectedAppt.bookingConfirmed && selectedAppt.calendarEventId) ? (
               <button
                 type="button"
@@ -2369,8 +2393,30 @@ export function DoctorDashboardView({
                 <ClinicSelect
                   value={apptStatus}
                   onChange={(next) => setApptStatus(next as AppointmentStatus)}
-                  options={APPT_STATUSES.map((st) => ({ value: st, label: st }))}
+                  options={APPT_STATUSES.map((st) => {
+                    const check = canTransitionAppointmentStatus(selectedAppt, st, userRole);
+                    return {
+                      value: st,
+                      label: st,
+                      disabled: !check.allowed,
+                      description: !check.allowed ? check.reason : undefined,
+                    };
+                  })}
                 />
+                {(() => {
+                  const completedCheck = canTransitionAppointmentStatus(selectedAppt, 'Completed', userRole);
+                  if (!isAttendanceStatus(selectedAppt.status) && !completedCheck.allowed && completedCheck.reason) {
+                    return <p className="text-[11px] text-slate-500 mt-1">{completedCheck.reason}</p>;
+                  }
+                  if (isAttendanceStatus(selectedAppt.status) && userRole !== 'admin') {
+                    return (
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        You can switch between Completed and No-show. Only an admin can revert to another status.
+                      </p>
+                    );
+                  }
+                  return null;
+                })()}
               </div>
 
               <div>
@@ -2379,9 +2425,10 @@ export function DoctorDashboardView({
                 </label>
                 <input
                   value={apptEventId}
+                  disabled={isAttendanceStatus(apptStatus)}
                   onChange={(e) => setApptEventId(e.target.value)}
                   placeholder="Required before marking Confirmed"
-                  className="w-full px-3 py-2 text-sm font-mono-data border border-slate-200 rounded-lg"
+                  className="w-full px-3 py-2 text-sm font-mono-data border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-500"
                 />
               </div>
 
@@ -2391,9 +2438,10 @@ export function DoctorDashboardView({
                 </label>
                 <input
                   value={apptEventUrl}
+                  disabled={isAttendanceStatus(apptStatus)}
                   onChange={(e) => setApptEventUrl(e.target.value)}
                   placeholder="https://calendar.google.com/..."
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-500"
                 />
               </div>
 

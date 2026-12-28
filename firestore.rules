@@ -156,7 +156,7 @@ service cloud.firestore {
         && data.endAt is string && data.endAt.size() <= 50
         && data.calendarEventId is string && data.calendarEventId.size() <= 200
         && data.calendarEventUrl is string && data.calendarEventUrl.size() <= 600
-        && data.status in ['Requested', 'Pending Confirmation', 'Confirmed', 'Rescheduled', 'Cancelled']
+        && data.status in ['Requested', 'Pending Confirmation', 'Confirmed', 'Rescheduled', 'Cancelled', 'Completed', 'No-show']
         && data.bookingConfirmed is bool
         && (!data.bookingConfirmed || data.calendarEventId.size() > 0)
         && data.notes is string && data.notes.size() <= 2000

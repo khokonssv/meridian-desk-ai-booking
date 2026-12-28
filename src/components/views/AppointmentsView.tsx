@@ -12,6 +12,10 @@ import {
 import { buildDeterministicSlotId } from '../../lib/doctorAvailability';
 import { buildSlotIsoRange, formatDateTime, formatIsoDateDisplay, generateId } from '../../lib/formatters';
 import { AppointmentStatusSlot, StatusLabel } from '../StatusLabel';
+import {
+  canTransitionAppointmentStatus,
+  isAttendanceStatus,
+} from '../../lib/appointmentStatus';
 import type { AppointmentRecord, AppointmentStatus, DoctorRecord, UserRole } from '../../types';
 
 const APPT_STATUSES: AppointmentStatus[] = [
@@ -20,6 +24,8 @@ const APPT_STATUSES: AppointmentStatus[] = [
   'Confirmed',
   'Rescheduled',
   'Cancelled',
+  'Completed',
+  'No-show',
 ];
 
 interface Props {
@@ -177,6 +183,13 @@ export function AppointmentsView({
 
   async function handleSave() {
     if (!selected) return;
+
+    const transition = canTransitionAppointmentStatus(selected, editStatus, userRole);
+    if (!transition.allowed) {
+      onToast('error', 'Status change not allowed', transition.reason);
+      return;
+    }
+
     if (editStatus === 'Confirmed' && !editEventId.trim()) {
       onToast(
         'error',
@@ -189,43 +202,54 @@ export function AppointmentsView({
     setSaving(true);
     try {
       const assignedDoc = doctors.find((d) => d.doctorId === editDoctorId);
-      const confirmed =
-        Boolean(editEventId.trim()) &&
-        (editStatus === 'Confirmed' ||
-          (editStatus === 'Rescheduled' && Boolean(selected.bookingConfirmed)));
+      const attendanceUpdate = isAttendanceStatus(editStatus);
+      const effectiveEventId = attendanceUpdate
+        ? selected.calendarEventId || ''
+        : editEventId.trim();
+      const effectiveEventUrl = attendanceUpdate
+        ? selected.calendarEventUrl || ''
+        : editEventUrl.trim();
+      const confirmed = attendanceUpdate
+        ? Boolean(selected.bookingConfirmed)
+        : Boolean(effectiveEventId) &&
+          (editStatus === 'Confirmed' ||
+            (editStatus === 'Rescheduled' && Boolean(selected.bookingConfirmed)));
+
       await updateAppointment(selected.appointmentId, {
         status: editStatus,
-        calendarEventId: editEventId.trim(),
-        calendarEventUrl: editEventUrl.trim(),
+        calendarEventId: effectiveEventId,
+        calendarEventUrl: effectiveEventUrl,
         bookingConfirmed: confirmed,
         notes: editNotes.trim(),
         doctorId: assignedDoc?.doctorId || '',
         doctorName: assignedDoc?.name || '',
       });
 
-      if ((assignedDoc?.doctorId || '') !== (selected.doctorId || '')) {
-        await updateLead(selected.leadId, {
-          doctorId: assignedDoc?.doctorId || '',
-          doctorName: assignedDoc?.name || '',
-        }).catch(() => null);
-      }
+      if (!attendanceUpdate) {
+        if ((assignedDoc?.doctorId || '') !== (selected.doctorId || '')) {
+          await updateLead(selected.leadId, {
+            doctorId: assignedDoc?.doctorId || '',
+            doctorName: assignedDoc?.name || '',
+          }).catch(() => null);
+        }
 
-      if (confirmed) {
-        await updateLead(selected.leadId, {
-          status: 'Booked',
-          followUpOptOut: true,
-          followupQueueStatus: 'stopped',
-        });
-        await stopFollowupViaN8n({ leadId: selected.leadId, optedOut: true }).catch(() => null);
-      }
+        if (confirmed) {
+          await updateLead(selected.leadId, {
+            status: 'Booked',
+            followUpOptOut: true,
+            followupQueueStatus: 'stopped',
+          });
+          await stopFollowupViaN8n({ leadId: selected.leadId, optedOut: true }).catch(() => null);
+        }
 
-      if (editStatus === 'Cancelled' && selected.doctorId && selected.preferredDate && selected.preferredTime) {
-        const slotId = buildDeterministicSlotId(
-          selected.doctorId,
-          selected.preferredDate,
-          selected.preferredTime,
-        );
-        await deleteDoctorSlot(slotId).catch(() => null);
+        if (editStatus === 'Cancelled' && selected.doctorId && selected.preferredDate && selected.preferredTime) {
+          const slotId = buildDeterministicSlotId(
+            selected.doctorId,
+            selected.preferredDate,
+            selected.preferredTime,
+          );
+          await deleteDoctorSlot(slotId).catch(() => null);
+        }
       }
 
       onToast('success', 'Appointment updated');
@@ -448,7 +472,11 @@ export function AppointmentsView({
                       className={`w-full text-left px-1.5 py-1 rounded text-[11px] truncate cursor-pointer ${
                         a.status === 'Rescheduled'
                           ? 'bg-amber-50 hover:bg-amber-100/80'
-                          : 'bg-slate-100 hover:bg-blue-50'
+                          : a.status === 'Completed'
+                            ? 'bg-teal-50 hover:bg-teal-100/80'
+                            : a.status === 'No-show'
+                              ? 'bg-slate-200/80 hover:bg-slate-200'
+                              : 'bg-slate-100 hover:bg-blue-50'
                       }`}
                     >
                       <span className="font-medium text-slate-900">{a.preferredTime}</span>{' '}
@@ -504,6 +532,7 @@ export function AppointmentsView({
 
             {selected.status !== 'Confirmed' &&
             selected.status !== 'Cancelled' &&
+            !isAttendanceStatus(selected.status) &&
             !(selected.bookingConfirmed && selected.calendarEventId) ? (
               <button
                 type="button"
@@ -548,12 +577,29 @@ export function AppointmentsView({
                   onChange={(e) => setEditStatus(e.target.value as AppointmentStatus)}
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white"
                 >
-                  {APPT_STATUSES.map((st) => (
-                    <option key={st} value={st}>
-                      {st}
-                    </option>
-                  ))}
+                  {APPT_STATUSES.map((st) => {
+                    const check = canTransitionAppointmentStatus(selected, st, userRole);
+                    return (
+                      <option key={st} value={st} disabled={!check.allowed} title={check.reason}>
+                        {st}
+                      </option>
+                    );
+                  })}
                 </select>
+                {(() => {
+                  const completedCheck = canTransitionAppointmentStatus(selected, 'Completed', userRole);
+                  if (!isAttendanceStatus(selected.status) && !completedCheck.allowed && completedCheck.reason) {
+                    return <p className="text-[11px] text-slate-500 mt-1">{completedCheck.reason}</p>;
+                  }
+                  if (isAttendanceStatus(selected.status) && userRole !== 'admin') {
+                    return (
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        You can switch between Completed and No-show. Only an admin can revert to another status.
+                      </p>
+                    );
+                  }
+                  return null;
+                })()}
               </div>
 
               <div>
@@ -562,9 +608,10 @@ export function AppointmentsView({
                 </label>
                 <input
                   value={editEventId}
+                  disabled={isAttendanceStatus(editStatus)}
                   onChange={(e) => setEditEventId(e.target.value)}
                   placeholder="Required before marking Confirmed"
-                  className="w-full px-3 py-2 text-sm font-mono-data border border-slate-200 rounded-lg"
+                  className="w-full px-3 py-2 text-sm font-mono-data border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-500"
                 />
               </div>
 
@@ -574,9 +621,10 @@ export function AppointmentsView({
                 </label>
                 <input
                   value={editEventUrl}
+                  disabled={isAttendanceStatus(editStatus)}
                   onChange={(e) => setEditEventUrl(e.target.value)}
                   placeholder="https://calendar.google.com/..."
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-500"
                 />
               </div>
 

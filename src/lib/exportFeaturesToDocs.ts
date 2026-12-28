@@ -58,7 +58,7 @@ export const MERIDIAN_DESK_FEATURES: FeatureSection[] = [
     heading: 'Appointment Management & Calendar Views',
     items: [
       'List and monthly Calendar grid toggle inside Appointments view, plus dedicated Calendar view.',
-      'Search and status filtering (Requested, Pending Confirmation, Confirmed, Rescheduled, Cancelled).',
+      'Search and status filtering (Requested, Pending Confirmation, Confirmed, Rescheduled, Cancelled, Completed, No-show).',
       'One-click Book & Confirm in Google Calendar (n8n) from appointment details with automatic follow-up stopping.',
       'Enforced rule preventing Confirmed status without a Google Calendar Event ID.',
       'Lead ID traceability, validated Google Calendar Event URLs, notes editing, and admin-only deletion.',

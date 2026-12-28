@@ -232,7 +232,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["Requested", "Pending Confirmation", "Confirmed", "Rescheduled", "Cancelled"]
+          "enum": ["Requested", "Pending Confirmation", "Confirmed", "Rescheduled", "Cancelled", "Completed", "No-show"]
         },
         "bookingConfirmed": {
           "type": "boolean"
