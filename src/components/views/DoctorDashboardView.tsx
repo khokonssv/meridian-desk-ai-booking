@@ -224,6 +224,7 @@ export function DoctorDashboardView({
   const [docLinkedUid, setDocLinkedUid] = useState('');
   const [docCreateLogin, setDocCreateLogin] = useState(false);
   const [docLoginEmail, setDocLoginEmail] = useState('');
+  const [docGoogleCalendarId, setDocGoogleCalendarId] = useState('');
   const [docLoginPassword, setDocLoginPassword] = useState('');
   const [showDocPassword, setShowDocPassword] = useState(false);
   const [sendingReset, setSendingReset] = useState(false);
@@ -541,6 +542,7 @@ export function DoctorDashboardView({
     setDocLinkedUid('');
     setDocCreateLogin(true);
     setDocLoginEmail('');
+    setDocGoogleCalendarId('');
     setDocLoginPassword('');
     setShowDocPassword(false);
     setEditingLoginEmail(false);
@@ -568,6 +570,7 @@ export function DoctorDashboardView({
     setDocLinkedUid(doctor.linkedUid || '');
     setDocCreateLogin(false);
     setDocLoginEmail(doctor.loginEmail || '');
+    setDocGoogleCalendarId(doctor.googleCalendarId || '');
     setDocLoginPassword('');
     setShowDocPassword(false);
     setEditingLoginEmail(false);
@@ -908,6 +911,7 @@ export function DoctorDashboardView({
             workingHours: docHours,
             linkedUid: finalLinkedUid,
             loginEmail: finalLinkedUid ? finalLoginEmail : '',
+            googleCalendarId: docGoogleCalendarId.trim(),
           },
           isNew,
         );
@@ -2751,6 +2755,21 @@ export function DoctorDashboardView({
                     placeholder="Standard consultation"
                     className="w-full px-3.5 py-2.5 text-sm text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-[#596B70]"
                   />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
+                    Google Calendar ID <span className="font-normal text-[#596B70]">(Optional)</span>
+                  </label>
+                  <input
+                    disabled={userRole !== 'admin'}
+                    value={docGoogleCalendarId}
+                    onChange={(e) => setDocGoogleCalendarId(e.target.value)}
+                    placeholder="e.g., doctor@clinic.com or c_abc123...@group.calendar.google.com"
+                    className="w-full px-3.5 py-2.5 text-sm font-mono-data text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-[#596B70]"
+                  />
+                  <p className="text-[11px] text-[#596B70] mt-1">
+                    Leave blank for now to connect this doctor&apos;s Google Calendar later.
+                  </p>
                 </div>
               </div>
 

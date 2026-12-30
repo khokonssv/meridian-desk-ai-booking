@@ -1192,6 +1192,9 @@ export async function saveDoctor(
     ...(doctor.loginEmail !== undefined
       ? { loginEmail: sanitizeString(doctor.loginEmail, 200) }
       : {}),
+    ...(doctor.googleCalendarId !== undefined
+      ? { googleCalendarId: sanitizeString(doctor.googleCalendarId, 200) }
+      : {}),
     updatedAt: serverTimestamp(),
   };
 

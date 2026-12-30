@@ -335,7 +335,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'doctorId', 'name', 'title', 'specialty', 'qualification', 'bio',
           'active', 'slotDurationMinutes', 'consultationFeeNote',
-          'services', 'categories', 'photoUrl', 'workingHours', 'linkedUid', 'loginEmail', 'createdAt', 'updatedAt'
+          'services', 'categories', 'photoUrl', 'workingHours', 'linkedUid', 'loginEmail', 'googleCalendarId', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.doctorId)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
@@ -368,6 +368,7 @@ service cloud.firestore {
         && (data.workingHours.size() == 0 || data.workingHours[0] is map)
         && data.linkedUid is string && data.linkedUid.size() <= 128
         && (!('loginEmail' in data) || (data.loginEmail is string && (data.loginEmail == '' || isValidEmail(data.loginEmail))))
+        && (!('googleCalendarId' in data) || (data.googleCalendarId is string && data.googleCalendarId.size() <= 200))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

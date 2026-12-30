@@ -727,6 +727,11 @@
           "maxLength": 200,
           "description": "Optional login email associated with the doctor's portal account (never stores passwords)."
         },
+        "googleCalendarId": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional Google Calendar ID for routing this doctor's appointments (placeholder until connected)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

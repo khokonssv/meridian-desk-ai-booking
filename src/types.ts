@@ -124,6 +124,7 @@ export interface DoctorRecord {
   workingHours: DoctorWorkingHour[];
   linkedUid: string;
   loginEmail?: string;
+  googleCalendarId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
