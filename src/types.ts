@@ -371,6 +371,7 @@ export interface AppointmentBookResponse {
   appointmentStatus: string;
   leadId: string;
   doctorId?: string;
+  canonicalDoctorId?: string;
   doctorName?: string;
   calendarId?: string;
   calendarEventId: string;

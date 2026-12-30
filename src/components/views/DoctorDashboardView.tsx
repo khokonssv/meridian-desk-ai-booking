@@ -200,11 +200,32 @@ export function DoctorDashboardView({
   const [selectedAppt, setSelectedAppt] = useState<AppointmentRecord | null>(null);
   const [apptStatus, setApptStatus] = useState<AppointmentStatus>('Requested');
   const [apptDoctorId, setApptDoctorId] = useState('');
-  const [apptEventId, setApptEventId] = useState('');
-  const [apptEventUrl, setApptEventUrl] = useState('');
   const [apptNotes, setApptNotes] = useState('');
   const [savingAppt, setSavingAppt] = useState(false);
   const [bookingCalendar, setBookingCalendar] = useState(false);
+  const [retryingCalendarSync, setRetryingCalendarSync] = useState(false);
+  const [copiedCalendarField, setCopiedCalendarField] = useState<string>('');
+  const [pendingCalendarSyncByAppt, setPendingCalendarSyncByAppt] = useState<
+    Record<
+      string,
+      {
+        appointmentId: string;
+        leadId: string;
+        calendarId: string;
+        calendarEventId: string;
+        calendarEventUrl: string;
+        doctorId: string;
+        doctorName: string;
+        startAt: string;
+        endAt: string;
+        notes: string;
+        preferredDate: string;
+        preferredTime: string;
+        errorMessage: string;
+        bookingMessage: string;
+      }
+    >
+  >({});
 
   const [selectedLead, setSelectedLead] = useState<LeadRecord | null>(null);
   const [leadDoctorId, setLeadDoctorId] = useState('');
@@ -1093,9 +1114,133 @@ export function DoctorDashboardView({
     setSelectedAppt(appt);
     setApptStatus(appt.status);
     setApptDoctorId(appt.doctorId || '');
-    setApptEventId(appt.calendarEventId || '');
-    setApptEventUrl(appt.calendarEventUrl || '');
     setApptNotes(appt.notes || '');
+    setCopiedCalendarField('');
+  }
+
+  async function handleCopyCalendarValue(value: string, fieldKey: string, label: string) {
+    const clean = (value || '').trim();
+    if (!clean) return;
+    try {
+      await navigator.clipboard.writeText(clean);
+      setCopiedCalendarField(fieldKey);
+      window.setTimeout(() => {
+        setCopiedCalendarField((prev) => (prev === fieldKey ? '' : prev));
+      }, 2000);
+      onToast('success', `${label} copied`);
+    } catch {
+      onToast('error', `Could not copy ${label}`, 'Please select and copy the value manually.');
+    }
+  }
+
+  async function persistConfirmedBookingToFirebase(sync: {
+    appointmentId: string;
+    leadId: string;
+    calendarId: string;
+    calendarEventId: string;
+    calendarEventUrl: string;
+    doctorId: string;
+    doctorName: string;
+    startAt: string;
+    endAt: string;
+    notes: string;
+    preferredDate: string;
+    preferredTime: string;
+    bookingMessage: string;
+  }) {
+    await updateAppointment(sync.appointmentId, {
+      status: 'Confirmed',
+      bookingConfirmed: true,
+      ...(sync.calendarId ? { calendarId: sync.calendarId } : {}),
+      calendarEventId: sync.calendarEventId,
+      calendarEventUrl: sync.calendarEventUrl,
+      needsCalendarReview: !sync.doctorId,
+      startAt: sync.startAt,
+      endAt: sync.endAt,
+      notes: sync.notes,
+      doctorId: sync.doctorId,
+      doctorName: sync.doctorName,
+    });
+
+    await updateLead(sync.leadId, {
+      status: 'Booked',
+      followUpOptOut: true,
+      followupQueueStatus: 'stopped',
+      doctorId: sync.doctorId,
+      doctorName: sync.doctorName,
+    }).catch(() => null);
+
+    if (sync.doctorId && sync.preferredDate && sync.preferredTime) {
+      const slotId = buildDeterministicSlotId(
+        sync.doctorId,
+        sync.preferredDate,
+        sync.preferredTime,
+      );
+      await createDoctorSlot({
+        slotId,
+        doctorId: sync.doctorId,
+        date: sync.preferredDate,
+        startAt: sync.startAt,
+        endAt: sync.endAt,
+        status: 'booked',
+      }).catch(() => null);
+    }
+
+    await stopFollowupViaN8n({ leadId: sync.leadId, optedOut: true }).catch(() => null);
+
+    setPendingCalendarSyncByAppt((prev) => {
+      if (!(sync.appointmentId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sync.appointmentId];
+      return next;
+    });
+
+    setSelectedAppt((prev) =>
+      prev && prev.appointmentId === sync.appointmentId
+        ? {
+            ...prev,
+            status: 'Confirmed',
+            bookingConfirmed: true,
+            ...(sync.calendarId ? { calendarId: sync.calendarId } : {}),
+            calendarEventId: sync.calendarEventId,
+            calendarEventUrl: sync.calendarEventUrl,
+            needsCalendarReview: !sync.doctorId,
+            startAt: sync.startAt,
+            endAt: sync.endAt,
+            notes: sync.notes,
+            doctorId: sync.doctorId,
+            doctorName: sync.doctorName,
+          }
+        : prev,
+    );
+    setApptStatus('Confirmed');
+    setApptDoctorId(sync.doctorId);
+    setApptNotes(sync.notes);
+
+    onToast('success', 'Appointment confirmed', sync.bookingMessage);
+    await onRefresh();
+  }
+
+  async function handleRetryPendingCalendarSync(appointmentId: string) {
+    const pending = pendingCalendarSyncByAppt[appointmentId];
+    if (!pending || retryingCalendarSync) return;
+    setRetryingCalendarSync(true);
+    try {
+      await persistConfirmedBookingToFirebase(pending);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Unable to save confirmation to Firebase.';
+      setPendingCalendarSyncByAppt((prev) => ({
+        ...prev,
+        [appointmentId]: { ...pending, errorMessage: errMsg },
+      }));
+      onToast(
+        'error',
+        'Firebase save still failed',
+        'Do NOT rebook this slot. The Google Calendar event already exists.',
+      );
+    } finally {
+      setRetryingCalendarSync(false);
+    }
   }
 
   async function handleSaveAppt() {
@@ -1107,11 +1252,15 @@ export function DoctorDashboardView({
       return;
     }
 
-    if (apptStatus === 'Confirmed' && !apptEventId.trim()) {
+    const existingEventId = (selectedAppt.calendarEventId || '').trim();
+    const existingEventUrl = (selectedAppt.calendarEventUrl || '').trim();
+    const existingCalendarId = (selectedAppt.calendarId || '').trim();
+
+    if (apptStatus === 'Confirmed' && !existingEventId) {
       onToast(
         'error',
-        'Calendar Event ID required',
-        'Provide a Google Calendar event ID before marking this visit Confirmed.',
+        'Book in Google Calendar first',
+        'Use "Book & Confirm in Google Calendar (n8n)" to automatically generate a Calendar Event ID before confirming.',
       );
       return;
     }
@@ -1120,22 +1269,18 @@ export function DoctorDashboardView({
     try {
       const assignedDoc = doctors.find((d) => d.doctorId === apptDoctorId);
       const attendanceUpdate = isAttendanceStatus(apptStatus);
-      const effectiveEventId = attendanceUpdate
-        ? selectedAppt.calendarEventId || ''
-        : apptEventId.trim();
-      const effectiveEventUrl = attendanceUpdate
-        ? selectedAppt.calendarEventUrl || ''
-        : apptEventUrl.trim();
       const confirmed = attendanceUpdate
-        ? Boolean(selectedAppt.bookingConfirmed)
-        : Boolean(effectiveEventId) &&
+        ? Boolean(selectedAppt.bookingConfirmed && existingEventId)
+        : Boolean(existingEventId) &&
           (apptStatus === 'Confirmed' ||
             (apptStatus === 'Rescheduled' && Boolean(selectedAppt.bookingConfirmed)));
 
+      // Never overwrite existing Google Calendar event metadata with empty strings
       await updateAppointment(selectedAppt.appointmentId, {
         status: apptStatus,
-        calendarEventId: effectiveEventId,
-        calendarEventUrl: effectiveEventUrl,
+        ...(existingCalendarId ? { calendarId: existingCalendarId } : {}),
+        ...(existingEventId ? { calendarEventId: existingEventId } : {}),
+        ...(existingEventUrl ? { calendarEventUrl: existingEventUrl } : {}),
         bookingConfirmed: confirmed,
         notes: apptNotes.trim(),
         doctorId: assignedDoc?.doctorId || '',
@@ -1183,7 +1328,26 @@ export function DoctorDashboardView({
 
   async function handleBookApptCalendar() {
     if (!selectedAppt || bookingCalendar) return;
-    const assignedDoc = doctors.find((d) => d.doctorId === (apptDoctorId || selectedAppt.doctorId));
+
+    if (pendingCalendarSyncByAppt[selectedAppt.appointmentId]) {
+      onToast(
+        'error',
+        'Calendar event already created',
+        'Use "Retry Saving to Firebase" above instead of creating a duplicate event.',
+      );
+      return;
+    }
+
+    const assignedDoc = doctors.find((d) => d.doctorId === apptDoctorId);
+    if (!assignedDoc) {
+      onToast(
+        'error',
+        'Doctor required',
+        'Select an assigned doctor before booking and confirming in Google Calendar.',
+      );
+      return;
+    }
+
     const range =
       selectedAppt.startAt && selectedAppt.endAt
         ? { startAt: selectedAppt.startAt, endAt: selectedAppt.endAt }
@@ -1191,7 +1355,7 @@ export function DoctorDashboardView({
             selectedAppt.preferredDate,
             selectedAppt.preferredTime,
             selectedAppt.timezone || 'America/New_York',
-            assignedDoc?.slotDurationMinutes || 60,
+            assignedDoc.slotDurationMinutes || 60,
           );
     if (!range) {
       onToast('error', 'Missing slot time', 'Set a valid date and time first.');
@@ -1211,64 +1375,59 @@ export function DoctorDashboardView({
         endAt: range.endAt,
         timezone: selectedAppt.timezone || 'America/New_York',
         source: 'doctor-dashboard',
-        doctorId: assignedDoc?.doctorId || '',
-        doctorName: assignedDoc?.name || '',
+        doctorId: assignedDoc.doctorId,
+        doctorName: assignedDoc.name,
       });
 
       await recordAutomationLog({
         executionId: res.executionId || generateId('exec'),
         workflowName: 'Appointment Book (Doctor Dashboard)',
         leadId: selectedAppt.leadId,
-        status: res.bookingConfirmed ? 'Success' : 'Failed',
+        status: res.bookingConfirmed && res.calendarEventId ? 'Success' : 'Failed',
         responseMessage: res.message,
         errorDetails: res.errorDetails || '',
-        payloadSummary: `${selectedAppt.fullName} · ${assignedDoc?.name || 'Unassigned'} · ${selectedAppt.service}`,
+        payloadSummary: `${selectedAppt.fullName} · ${assignedDoc.name} · ${selectedAppt.service}`,
         httpStatus: res.httpStatus,
         endpointType: 'production',
-      });
+      }).catch(() => null);
 
-      if (res.bookingConfirmed && res.calendarEventId) {
-        const savedDoctorId = res.doctorId || assignedDoc?.doctorId || '';
-        const savedDoctorName = res.doctorName || assignedDoc?.name || '';
-        await updateAppointment(selectedAppt.appointmentId, {
-          status: 'Confirmed',
-          bookingConfirmed: true,
-          ...(res.calendarId ? { calendarId: res.calendarId } : {}),
-          calendarEventId: res.calendarEventId,
-          calendarEventUrl: res.calendarEventUrl || '',
-          needsCalendarReview: !savedDoctorId,
+      const createdEventId = (res.calendarEventId || '').trim();
+      if (res.bookingConfirmed && createdEventId) {
+        const syncPayload = {
+          appointmentId: selectedAppt.appointmentId,
+          leadId: selectedAppt.leadId,
+          calendarId: (res.calendarId || '').trim(),
+          calendarEventId: createdEventId,
+          calendarEventUrl: (res.calendarEventUrl || '').trim(),
+          doctorId: res.doctorId || assignedDoc.doctorId,
+          doctorName: res.doctorName || assignedDoc.name,
           startAt: range.startAt,
           endAt: range.endAt,
           notes: apptNotes.trim(),
-          doctorId: savedDoctorId,
-          doctorName: savedDoctorName,
-        });
-        await updateLead(selectedAppt.leadId, {
-          status: 'Booked',
-          followUpOptOut: true,
-          followupQueueStatus: 'stopped',
-          doctorId: assignedDoc?.doctorId || '',
-          doctorName: assignedDoc?.name || '',
-        }).catch(() => null);
-        if (assignedDoc) {
-          const slotId = buildDeterministicSlotId(
-            assignedDoc.doctorId,
-            selectedAppt.preferredDate,
-            selectedAppt.preferredTime,
+          preferredDate: selectedAppt.preferredDate,
+          preferredTime: selectedAppt.preferredTime,
+          bookingMessage: res.message,
+        };
+        try {
+          await persistConfirmedBookingToFirebase(syncPayload);
+        } catch (dbErr) {
+          const errorMessage =
+            dbErr instanceof Error
+              ? dbErr.message
+              : 'Failed to save booking confirmation to Firebase.';
+          setPendingCalendarSyncByAppt((prev) => ({
+            ...prev,
+            [selectedAppt.appointmentId]: {
+              ...syncPayload,
+              errorMessage,
+            },
+          }));
+          onToast(
+            'error',
+            'Calendar created — Firebase save failed',
+            'Do NOT rebook this slot. Use "Retry Saving to Firebase" to save the Event ID and URL.',
           );
-          await createDoctorSlot({
-            slotId,
-            doctorId: assignedDoc.doctorId,
-            date: selectedAppt.preferredDate,
-            startAt: range.startAt,
-            endAt: range.endAt,
-            status: 'booked',
-          }).catch(() => null);
         }
-        await stopFollowupViaN8n({ leadId: selectedAppt.leadId, optedOut: true }).catch(() => null);
-        onToast('success', 'Appointment confirmed', res.message);
-        setSelectedAppt(null);
-        await onRefresh();
       } else {
         onToast('error', 'Booking not confirmed', res.message);
       }
@@ -2341,35 +2500,105 @@ export function DoctorDashboardView({
               </div>
             </div>
 
-            {selectedAppt.calendarEventUrl ? (
-              <a
-                href={selectedAppt.calendarEventUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#164E52] hover:text-[#103B3E] hover:underline"
-              >
-                Open Google Calendar Event <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            ) : null}
+            {(() => {
+              const pendingSync = pendingCalendarSyncByAppt[selectedAppt.appointmentId];
+              if (pendingSync) {
+                return (
+                  <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50/90 text-amber-950 text-xs space-y-2.5">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div className="min-w-0 space-y-1">
+                        <p className="font-semibold">
+                          Google Calendar Event Created — Firebase Save Failed
+                        </p>
+                        <p className="text-amber-900">
+                          Do not rebook this slot. The calendar event already exists, but saving it
+                          to the appointment record failed.
+                        </p>
+                        <p className="font-mono-data text-[11px] break-all text-amber-900">
+                          Event ID: {pendingSync.calendarEventId}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={retryingCalendarSync}
+                        onClick={() => void handleRetryPendingCalendarSync(selectedAppt.appointmentId)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-700 text-white font-medium hover:bg-amber-800 disabled:opacity-60 cursor-pointer"
+                      >
+                        {retryingCalendarSync ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        Retry Saving to Firebase
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyCalendarValue(
+                            pendingSync.calendarEventId,
+                            'pendingEventId',
+                            'Event ID',
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-amber-900 hover:bg-amber-100/70 cursor-pointer"
+                      >
+                        {copiedCalendarField === 'pendingEventId' ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        Copy ID
+                      </button>
+                      {pendingSync.calendarEventUrl ? (
+                        <a
+                          href={pendingSync.calendarEventUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-amber-900 font-medium hover:underline"
+                        >
+                          Open Event <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              }
 
-            {selectedAppt.status !== 'Confirmed' &&
-            selectedAppt.status !== 'Cancelled' &&
-            !isAttendanceStatus(selectedAppt.status) &&
-            !(selectedAppt.bookingConfirmed && selectedAppt.calendarEventId) ? (
-              <button
-                type="button"
-                disabled={bookingCalendar}
-                onClick={() => void handleBookApptCalendar()}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#164E52] text-white text-sm font-medium rounded-xl hover:bg-[#103B3E] disabled:opacity-60 transition-colors cursor-pointer"
-              >
-                {bookingCalendar ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <CalendarCheck className="w-4 h-4" />
-                )}
-                Book &amp; Confirm in Google Calendar (n8n)
-              </button>
-            ) : null}
+              if (
+                selectedAppt.status !== 'Confirmed' &&
+                selectedAppt.status !== 'Cancelled' &&
+                !isAttendanceStatus(selectedAppt.status) &&
+                !(selectedAppt.bookingConfirmed && selectedAppt.calendarEventId)
+              ) {
+                return (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      disabled={bookingCalendar || !apptDoctorId}
+                      onClick={() => void handleBookApptCalendar()}
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#164E52] text-white text-sm font-medium rounded-xl hover:bg-[#103B3E] disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {bookingCalendar ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <CalendarCheck className="w-4 h-4" />
+                      )}
+                      Book &amp; Confirm in Google Calendar (n8n)
+                    </button>
+                    {!apptDoctorId ? (
+                      <p className="text-[11px] text-amber-700">
+                        Select an assigned doctor below before booking in Google Calendar.
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              }
+
+              return null;
+            })()}
 
             <div className="space-y-4 border-t border-slate-200 pt-4">
               <div>
@@ -2404,11 +2633,17 @@ export function DoctorDashboardView({
                   onChange={(next) => setApptStatus(next as AppointmentStatus)}
                   options={APPT_STATUSES.map((st) => {
                     const check = canTransitionAppointmentStatus(selectedAppt, st, userRole);
+                    const needsBookingEvent =
+                      st === 'Confirmed' && !(selectedAppt.calendarEventId || '').trim();
                     return {
                       value: st,
                       label: st,
-                      disabled: !check.allowed,
-                      description: !check.allowed ? check.reason : undefined,
+                      disabled: !check.allowed || needsBookingEvent,
+                      description: !check.allowed
+                        ? check.reason
+                        : needsBookingEvent
+                          ? 'Book via Google Calendar (n8n) to confirm'
+                          : undefined,
                     };
                   })}
                 />
@@ -2432,26 +2667,85 @@ export function DoctorDashboardView({
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Google Calendar Event ID
                 </label>
-                <input
-                  value={apptEventId}
-                  disabled={isAttendanceStatus(apptStatus)}
-                  onChange={(e) => setApptEventId(e.target.value)}
-                  placeholder="Required before marking Confirmed"
-                  className="w-full px-3 py-2 text-sm font-mono-data border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-500"
-                />
+                {(() => {
+                  const eventId = (selectedAppt.calendarEventId || '').trim();
+                  return (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50">
+                      {eventId ? (
+                        <span className="text-xs font-mono-data text-slate-900 break-all select-all">
+                          {eventId}
+                        </span>
+                      ) : (
+                        <span className="text-xs text-slate-400">Not created yet</span>
+                      )}
+                      {eventId ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyCalendarValue(eventId, 'eventId', 'Event ID')
+                          }
+                          aria-label="Copy Google Calendar Event ID"
+                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                        >
+                          {copiedCalendarField === 'eventId' ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-600" /> Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" /> Copy
+                            </>
+                          )}
+                        </button>
+                      ) : null}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Google Calendar Event URL
                 </label>
-                <input
-                  value={apptEventUrl}
-                  disabled={isAttendanceStatus(apptStatus)}
-                  onChange={(e) => setApptEventUrl(e.target.value)}
-                  placeholder="https://calendar.google.com/..."
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-500"
-                />
+                {(() => {
+                  const eventUrl = (selectedAppt.calendarEventUrl || '').trim();
+                  return (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50">
+                      {eventUrl ? (
+                        <a
+                          href={eventUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-[#164E52] hover:text-[#103B3E] hover:underline truncate"
+                        >
+                          Open Google Calendar Event <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+                      ) : (
+                        <span className="text-xs text-slate-400">Not created yet</span>
+                      )}
+                      {eventUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyCalendarValue(eventUrl, 'eventUrl', 'Event URL')
+                          }
+                          aria-label="Copy Google Calendar Event URL"
+                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                        >
+                          {copiedCalendarField === 'eventUrl' ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-600" /> Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" /> Copy
+                            </>
+                          )}
+                        </button>
+                      ) : null}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div>
