@@ -83,9 +83,11 @@ export function AppointmentsView({
   const [rescheduling, setRescheduling] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [showRescheduleBox, setShowRescheduleBox] = useState(false);
+  const [showCancelBox, setShowCancelBox] = useState(false);
   const [rescheduleDate, setRescheduleDate] = useState('');
   const [rescheduleTime, setRescheduleTime] = useState(PREFERRED_TIME_SLOTS[0] || '10:00 AM');
   const [cancelReason, setCancelReason] = useState('');
+  const [cancelReasonError, setCancelReasonError] = useState('');
 
   const [monthCursor, setMonthCursor] = useState(() => {
     const now = new Date();
@@ -115,9 +117,11 @@ export function AppointmentsView({
     setEditEventUrl(appt.calendarEventUrl || '');
     setEditNotes(appt.notes || '');
     setShowRescheduleBox(false);
+    setShowCancelBox(false);
     setRescheduleDate(appt.preferredDate || '');
     setRescheduleTime(appt.preferredTime || PREFERRED_TIME_SLOTS[0] || '10:00 AM');
     setCancelReason('');
+    setCancelReasonError('');
   }
 
   async function handleBookCalendar() {
@@ -343,6 +347,14 @@ export function AppointmentsView({
       return;
     }
 
+    const trimmedReason = cancelReason.trim();
+    if (!trimmedReason) {
+      setShowCancelBox(true);
+      setCancelReasonError('Please enter a cancellation reason before confirming.');
+      return;
+    }
+    setCancelReasonError('');
+
     const user = auth.currentUser;
     if (!user) {
       onToast('error', 'Sign-in required', 'Please sign in again to cancel appointments.');
@@ -360,7 +372,7 @@ export function AppointmentsView({
         calendarId: selected.calendarId || '',
         calendarEventId: selected.calendarEventId,
         requestId: generateId('cancel'),
-        reason: cancelReason.trim() || 'Cancelled from staff dashboard',
+        cancellationReason: trimmedReason,
         fullName: selected.fullName,
         email: selected.email,
         phone: selected.phone,
@@ -391,9 +403,7 @@ export function AppointmentsView({
       await updateAppointment(selected.appointmentId, {
         status: 'Cancelled',
         bookingConfirmed: false,
-        notes: cancelReason.trim()
-          ? `${editNotes.trim() ? `${editNotes.trim()}\n` : ''}Cancelled: ${cancelReason.trim()}`
-          : editNotes.trim(),
+        notes: `${editNotes.trim() ? `${editNotes.trim()}\n` : ''}Cancelled: ${trimmedReason}`,
       });
 
       if (selected.doctorId && selected.preferredDate && selected.preferredTime) {
@@ -411,9 +421,13 @@ export function AppointmentsView({
           ? 'Already cancelled'
           : res.emailSent
             ? 'Appointment cancelled'
-            : 'Cancelled (email failed)',
-        res.message,
+            : 'Appointment cancelled (email not sent)',
+        res.emailSent || res.alreadyCancelled
+          ? res.message
+          : 'The appointment was cancelled, but the notification email could not be sent.',
       );
+      setShowCancelBox(false);
+      setCancelReason('');
       setSelected(null);
       await onRefresh();
     } catch (err) {
@@ -813,8 +827,13 @@ export function AppointmentsView({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setShowRescheduleBox((prev) => !prev)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-800 rounded-md hover:bg-slate-100 cursor-pointer"
+                      disabled={cancelling}
+                      onClick={() => {
+                        setShowCancelBox(false);
+                        setCancelReasonError('');
+                        setShowRescheduleBox((prev) => !prev);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-800 rounded-md hover:bg-slate-100 disabled:opacity-60 cursor-pointer"
                     >
                       <CalendarClock className="w-3.5 h-3.5 text-amber-600" />
                       Reschedule
@@ -822,14 +841,14 @@ export function AppointmentsView({
                     <button
                       type="button"
                       disabled={cancelling}
-                      onClick={() => void handleCalendarCancel()}
+                      onClick={() => {
+                        setShowRescheduleBox(false);
+                        setShowCancelBox((prev) => !prev);
+                        setCancelReasonError('');
+                      }}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-white border border-red-200 text-red-700 rounded-md hover:bg-red-50 disabled:opacity-60 cursor-pointer"
                     >
-                      {cancelling ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Ban className="w-3.5 h-3.5" />
-                      )}
+                      <Ban className="w-3.5 h-3.5" />
                       Cancel Event
                     </button>
                   </div>
@@ -868,13 +887,68 @@ export function AppointmentsView({
                   </div>
                 ) : null}
 
-                <input
-                  type="text"
-                  value={cancelReason}
-                  onChange={(e) => setCancelReason(e.target.value)}
-                  placeholder="Optional cancellation reason (sent with cancellation request)"
-                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
-                />
+                {showCancelBox ? (
+                  <div className="pt-2 border-t border-red-200 space-y-2.5">
+                    <div>
+                      <label
+                        htmlFor="appointment-cancel-reason"
+                        className="block text-xs font-medium text-slate-800 mb-1"
+                      >
+                        Cancellation reason <span className="text-red-600">*</span>
+                      </label>
+                      <textarea
+                        id="appointment-cancel-reason"
+                        rows={3}
+                        required
+                        maxLength={1000}
+                        disabled={cancelling}
+                        value={cancelReason}
+                        onChange={(e) => {
+                          setCancelReason(e.target.value);
+                          if (cancelReasonError && e.target.value.trim()) {
+                            setCancelReasonError('');
+                          }
+                        }}
+                        placeholder="Enter the reason for cancelling this appointment..."
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-red-200 focus:border-red-400 disabled:bg-slate-50 disabled:text-slate-500 resize-y"
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        This reason will be included in the cancellation email sent to the patient.
+                      </p>
+                      {cancelReasonError ? (
+                        <p className="text-[11px] text-red-600 mt-1">{cancelReasonError}</p>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={cancelling}
+                        onClick={() => {
+                          setShowCancelBox(false);
+                          setCancelReasonError('');
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-700 rounded-md hover:bg-slate-100 disabled:opacity-60 cursor-pointer"
+                      >
+                        Keep Appointment
+                      </button>
+                      <button
+                        type="button"
+                        disabled={cancelling || !cancelReason.trim()}
+                        onClick={() => void handleCalendarCancel()}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-red-600 text-white rounded-md hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        {cancelling ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Cancelling…
+                          </>
+                        ) : (
+                          'Confirm Cancellation'
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : null}
 

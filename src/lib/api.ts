@@ -256,6 +256,7 @@ export async function cancelAppointmentViaN8n(
     calendarId?: string;
     calendarEventId: string;
     requestId?: string;
+    cancellationReason: string;
     reason?: string;
     fullName: string;
     email: string;
