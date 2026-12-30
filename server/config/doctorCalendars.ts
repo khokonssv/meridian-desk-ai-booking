@@ -274,3 +274,26 @@ export function listConfiguredDoctorCalendars(): Array<{
     configured: isValidGoogleCalendarIdFormat(getEffectiveCalendarId(cfg)),
   }));
 }
+
+export function listDoctorCalendarMappings(): Array<{
+  key: DoctorCalendarConfig['key'];
+  defaultDoctorId: string;
+  canonicalDoctorId: string;
+  doctorName: string;
+  calendarId: string;
+  aliases: string[];
+  colorKey: DoctorCalendarConfig['colorKey'];
+}> {
+  return DOCTOR_CALENDAR_CONFIGS.map((cfg) => {
+    const effectiveCalendarId = getEffectiveCalendarId(cfg);
+    return {
+      key: cfg.key,
+      defaultDoctorId: getEffectiveDoctorId(cfg),
+      canonicalDoctorId: cfg.canonicalDoctorId,
+      doctorName: cfg.doctorName,
+      calendarId: isValidGoogleCalendarIdFormat(effectiveCalendarId) ? effectiveCalendarId : '',
+      aliases: [...cfg.aliases],
+      colorKey: cfg.colorKey,
+    };
+  });
+}

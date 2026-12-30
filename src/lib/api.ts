@@ -138,6 +138,42 @@ export async function checkAppointmentAvailability(
   return data as AvailabilityResponse;
 }
 
+export async function fetchDoctorCalendarMappings(idToken: string): Promise<
+  Array<{
+    key: string;
+    defaultDoctorId: string;
+    canonicalDoctorId: string;
+    doctorName: string;
+    calendarId: string;
+    aliases: string[];
+    colorKey?: string;
+  }>
+> {
+  const response = await fetch('/api/calendar/doctor-mappings', {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  const data = (await response.json()) as {
+    ok?: boolean;
+    error?: string;
+    mappings?: Array<{
+      key: string;
+      defaultDoctorId: string;
+      canonicalDoctorId: string;
+      doctorName: string;
+      calendarId: string;
+      aliases: string[];
+      colorKey?: string;
+    }>;
+  };
+  if (!response.ok || !Array.isArray(data.mappings)) {
+    throw new Error(data.error || `Failed to load doctor calendar mappings (HTTP ${response.status})`);
+  }
+  return data.mappings;
+}
+
 export async function bookAppointmentViaN8n(payload: {
   leadId: string;
   fullName: string;

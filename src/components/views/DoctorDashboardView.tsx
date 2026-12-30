@@ -32,9 +32,15 @@ import { PREFERRED_TIME_SLOTS } from '../../data/defaultConfig';
 import {
   bookAppointmentViaN8n,
   checkAppointmentAvailability,
+  fetchDoctorCalendarMappings,
   sendDoctorOnboardingToN8n,
   stopFollowupViaN8n,
 } from '../../lib/api';
+import {
+  type DoctorCalendarMapping,
+  didDoctorAssignmentChange,
+  resolveCalendarMappingForDoctor,
+} from '../../lib/doctorCalendarResolver';
 import {
   createDoctorMessage,
   createDoctorSlot,
@@ -245,7 +251,8 @@ export function DoctorDashboardView({
   const [docLinkedUid, setDocLinkedUid] = useState('');
   const [docCreateLogin, setDocCreateLogin] = useState(false);
   const [docLoginEmail, setDocLoginEmail] = useState('');
-  const [docGoogleCalendarId, setDocGoogleCalendarId] = useState('');
+  const [doctorCalendarMappings, setDoctorCalendarMappings] = useState<DoctorCalendarMapping[]>([]);
+  const [loadingCalendarMappings, setLoadingCalendarMappings] = useState(false);
   const [docLoginPassword, setDocLoginPassword] = useState('');
   const [showDocPassword, setShowDocPassword] = useState(false);
   const [sendingReset, setSendingReset] = useState(false);
@@ -258,6 +265,61 @@ export function DoctorDashboardView({
   const [docPhotoUrl, setDocPhotoUrl] = useState('');
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const photoInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    async function loadCanonicalMappings() {
+      if (userRole !== 'admin' && userRole !== 'staff') return;
+      const user = auth.currentUser;
+      if (!user) return;
+      setLoadingCalendarMappings(true);
+      try {
+        const idToken = await user.getIdToken();
+        const mappings = await fetchDoctorCalendarMappings(idToken);
+        if (active) setDoctorCalendarMappings(mappings);
+      } catch {
+        if (active) setDoctorCalendarMappings([]);
+      } finally {
+        if (active) setLoadingCalendarMappings(false);
+      }
+    }
+    void loadCanonicalMappings();
+    return () => {
+      active = false;
+    };
+  }, [currentUserUid, userRole]);
+
+  const selectedApptDoc = useMemo(
+    () => doctors.find((d) => d.doctorId === apptDoctorId) || null,
+    [doctors, apptDoctorId],
+  );
+
+  const resolvedApptCalendar = useMemo(
+    () =>
+      selectedApptDoc
+        ? resolveCalendarMappingForDoctor(doctorCalendarMappings, selectedApptDoc)
+        : null,
+    [doctorCalendarMappings, selectedApptDoc],
+  );
+
+  const hasApptDoctorChanged = useMemo(() => {
+    if (!selectedAppt) return false;
+    return didDoctorAssignmentChange(
+      { doctorId: selectedAppt.doctorId, doctorName: selectedAppt.doctorName },
+      apptDoctorId,
+      selectedApptDoc?.name || '',
+      doctorCalendarMappings,
+    );
+  }, [selectedAppt, apptDoctorId, selectedApptDoc, doctorCalendarMappings]);
+
+  const resolvedDocModalCalendar = useMemo(
+    () =>
+      resolveCalendarMappingForDoctor(doctorCalendarMappings, {
+        doctorId: editingDoctor?.doctorId || '',
+        name: docName,
+      }),
+    [doctorCalendarMappings, editingDoctor, docName],
+  );
   const [docCategories, setDocCategories] = useState<string[]>([]);
   const [docServices, setDocServices] = useState<string[]>([]);
   const [docHours, setDocHours] = useState<DoctorWorkingHour[]>(
@@ -563,7 +625,6 @@ export function DoctorDashboardView({
     setDocLinkedUid('');
     setDocCreateLogin(true);
     setDocLoginEmail('');
-    setDocGoogleCalendarId('');
     setDocLoginPassword('');
     setShowDocPassword(false);
     setEditingLoginEmail(false);
@@ -591,7 +652,6 @@ export function DoctorDashboardView({
     setDocLinkedUid(doctor.linkedUid || '');
     setDocCreateLogin(false);
     setDocLoginEmail(doctor.loginEmail || '');
-    setDocGoogleCalendarId(doctor.googleCalendarId || '');
     setDocLoginPassword('');
     setShowDocPassword(false);
     setEditingLoginEmail(false);
@@ -933,7 +993,7 @@ export function DoctorDashboardView({
             workingHours: docHours,
             linkedUid: finalLinkedUid,
             loginEmail: finalLinkedUid ? finalLoginEmail : '',
-            googleCalendarId: docGoogleCalendarId.trim(),
+            googleCalendarId: resolvedDocModalCalendar?.calendarId || '',
           },
           isNew,
         );
@@ -1254,33 +1314,53 @@ export function DoctorDashboardView({
 
     const existingEventId = (selectedAppt.calendarEventId || '').trim();
     const existingEventUrl = (selectedAppt.calendarEventUrl || '').trim();
-    const existingCalendarId = (selectedAppt.calendarId || '').trim();
+    const assignedDoc = doctors.find((d) => d.doctorId === apptDoctorId) || null;
+    const resolvedCalendar = assignedDoc
+      ? resolveCalendarMappingForDoctor(doctorCalendarMappings, assignedDoc)
+      : null;
+    const doctorChanged = didDoctorAssignmentChange(
+      { doctorId: selectedAppt.doctorId, doctorName: selectedAppt.doctorName },
+      apptDoctorId,
+      assignedDoc?.name || '',
+      doctorCalendarMappings,
+    );
 
-    if (apptStatus === 'Confirmed' && !existingEventId) {
+    if (apptStatus === 'Confirmed' && (doctorChanged || !existingEventId)) {
       onToast(
         'error',
-        'Book in Google Calendar first',
-        'Use "Book & Confirm in Google Calendar (n8n)" to automatically generate a Calendar Event ID before confirming.',
+        doctorChanged ? 'Rebook for the new doctor first' : 'Book in Google Calendar first',
+        doctorChanged
+          ? 'The assigned doctor changed. Save the reassignment and click "Book & Confirm in Google Calendar (n8n)" to create an event on the new doctor\'s calendar.'
+          : 'Use "Book & Confirm in Google Calendar (n8n)" to automatically generate a Calendar Event ID before confirming.',
       );
       return;
     }
 
     setSavingAppt(true);
     try {
-      const assignedDoc = doctors.find((d) => d.doctorId === apptDoctorId);
       const attendanceUpdate = isAttendanceStatus(apptStatus);
-      const confirmed = attendanceUpdate
-        ? Boolean(selectedAppt.bookingConfirmed && existingEventId)
-        : Boolean(existingEventId) &&
-          (apptStatus === 'Confirmed' ||
-            (apptStatus === 'Rescheduled' && Boolean(selectedAppt.bookingConfirmed)));
+      // Always persist the Calendar ID belonging to the currently selected doctor (never a stale ID)
+      const nextCalendarId = resolvedCalendar?.calendarId || '';
+      const shouldPreserveEvent = !doctorChanged;
+      const effectiveEventId = shouldPreserveEvent ? existingEventId : '';
+      const effectiveEventUrl = shouldPreserveEvent ? existingEventUrl : '';
+      const confirmed = doctorChanged
+        ? false
+        : attendanceUpdate
+          ? Boolean(selectedAppt.bookingConfirmed && effectiveEventId)
+          : Boolean(effectiveEventId) &&
+            (apptStatus === 'Confirmed' ||
+              (apptStatus === 'Rescheduled' && Boolean(selectedAppt.bookingConfirmed)));
 
-      // Never overwrite existing Google Calendar event metadata with empty strings
       await updateAppointment(selectedAppt.appointmentId, {
         status: apptStatus,
-        ...(existingCalendarId ? { calendarId: existingCalendarId } : {}),
-        ...(existingEventId ? { calendarEventId: existingEventId } : {}),
-        ...(existingEventUrl ? { calendarEventUrl: existingEventUrl } : {}),
+        calendarId: nextCalendarId,
+        ...(doctorChanged
+          ? { calendarEventId: '', calendarEventUrl: '' }
+          : {
+              ...(effectiveEventId ? { calendarEventId: effectiveEventId } : {}),
+              ...(effectiveEventUrl ? { calendarEventUrl: effectiveEventUrl } : {}),
+            }),
         bookingConfirmed: confirmed,
         notes: apptNotes.trim(),
         doctorId: assignedDoc?.doctorId || '',
@@ -1348,6 +1428,19 @@ export function DoctorDashboardView({
       return;
     }
 
+    const resolvedCalendar = resolveCalendarMappingForDoctor(
+      doctorCalendarMappings,
+      assignedDoc,
+    );
+    if (!resolvedCalendar) {
+      onToast(
+        'error',
+        'Doctor calendar not mapped',
+        `${assignedDoc.name} is not linked to a valid canonical Google Calendar mapping and cannot be booked.`,
+      );
+      return;
+    }
+
     const range =
       selectedAppt.startAt && selectedAppt.endAt
         ? { startAt: selectedAppt.startAt, endAt: selectedAppt.endAt }
@@ -1375,8 +1468,8 @@ export function DoctorDashboardView({
         endAt: range.endAt,
         timezone: selectedAppt.timezone || 'America/New_York',
         source: 'doctor-dashboard',
-        doctorId: assignedDoc.doctorId,
-        doctorName: assignedDoc.name,
+        doctorId: resolvedCalendar.canonicalDoctorId,
+        doctorName: resolvedCalendar.doctorName,
       });
 
       await recordAutomationLog({
@@ -1396,11 +1489,11 @@ export function DoctorDashboardView({
         const syncPayload = {
           appointmentId: selectedAppt.appointmentId,
           leadId: selectedAppt.leadId,
-          calendarId: (res.calendarId || '').trim(),
+          calendarId: (res.calendarId || resolvedCalendar.calendarId).trim(),
           calendarEventId: createdEventId,
           calendarEventUrl: (res.calendarEventUrl || '').trim(),
-          doctorId: res.doctorId || assignedDoc.doctorId,
-          doctorName: res.doctorName || assignedDoc.name,
+          doctorId: assignedDoc.doctorId,
+          doctorName: assignedDoc.name,
           startAt: range.startAt,
           endAt: range.endAt,
           notes: apptNotes.trim(),
@@ -2573,11 +2666,12 @@ export function DoctorDashboardView({
                 !isAttendanceStatus(selectedAppt.status) &&
                 !(selectedAppt.bookingConfirmed && selectedAppt.calendarEventId)
               ) {
+                const canBook = Boolean(apptDoctorId && resolvedApptCalendar && !bookingCalendar);
                 return (
                   <div className="space-y-1.5">
                     <button
                       type="button"
-                      disabled={bookingCalendar || !apptDoctorId}
+                      disabled={!canBook}
                       onClick={() => void handleBookApptCalendar()}
                       className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#164E52] text-white text-sm font-medium rounded-xl hover:bg-[#103B3E] disabled:opacity-50 transition-colors cursor-pointer"
                     >
@@ -2591,6 +2685,11 @@ export function DoctorDashboardView({
                     {!apptDoctorId ? (
                       <p className="text-[11px] text-amber-700">
                         Select an assigned doctor below before booking in Google Calendar.
+                      </p>
+                    ) : !loadingCalendarMappings && !resolvedApptCalendar ? (
+                      <p className="text-[11px] text-red-700">
+                        Selected doctor is not linked to a valid Google Calendar mapping and cannot
+                        be booked.
                       </p>
                     ) : null}
                   </div>
@@ -2625,6 +2724,27 @@ export function DoctorDashboardView({
               </div>
 
               <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Doctor Google Calendar ID
+                </label>
+                <div className="px-3 py-2 rounded-lg border border-slate-200 bg-slate-50">
+                  {resolvedApptCalendar ? (
+                    <span className="text-xs font-mono-data text-slate-800 break-all select-all">
+                      {resolvedApptCalendar.calendarId}
+                    </span>
+                  ) : !apptDoctorId ? (
+                    <span className="text-xs text-slate-400">Select an assigned doctor</span>
+                  ) : loadingCalendarMappings ? (
+                    <span className="text-xs text-slate-400">Resolving calendar mapping…</span>
+                  ) : (
+                    <span className="text-xs text-red-700">
+                      No canonical Google Calendar mapping found for this doctor
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div>
                 <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
                   Appointment Status
                 </label>
@@ -2634,7 +2754,8 @@ export function DoctorDashboardView({
                   options={APPT_STATUSES.map((st) => {
                     const check = canTransitionAppointmentStatus(selectedAppt, st, userRole);
                     const needsBookingEvent =
-                      st === 'Confirmed' && !(selectedAppt.calendarEventId || '').trim();
+                      st === 'Confirmed' &&
+                      (hasApptDoctorChanged || !(selectedAppt.calendarEventId || '').trim());
                     return {
                       value: st,
                       label: st,
@@ -2642,7 +2763,9 @@ export function DoctorDashboardView({
                       description: !check.allowed
                         ? check.reason
                         : needsBookingEvent
-                          ? 'Book via Google Calendar (n8n) to confirm'
+                          ? hasApptDoctorChanged
+                            ? 'Save and rebook for the newly assigned doctor'
+                            : 'Book via Google Calendar (n8n) to confirm'
                           : undefined,
                     };
                   })}
@@ -2663,7 +2786,17 @@ export function DoctorDashboardView({
                 })()}
               </div>
 
+              {hasApptDoctorChanged &&
+              ((selectedAppt.calendarEventId || '').trim() ||
+                (selectedAppt.calendarEventUrl || '').trim()) ? (
+                <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  Assigned doctor changed. Saving will clear the previous doctor&apos;s Google
+                  Calendar event details so they are not transferred to a different doctor.
+                </p>
+              ) : null}
+
               {(() => {
+                if (hasApptDoctorChanged) return null;
                 const eventId =
                   typeof selectedAppt.calendarEventId === 'string'
                     ? selectedAppt.calendarEventId.trim()
@@ -3065,17 +3198,22 @@ export function DoctorDashboardView({
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-medium text-[#103B3E] mb-1.5">
-                    Google Calendar ID <span className="font-normal text-[#596B70]">(Optional)</span>
+                    Google Calendar ID{' '}
+                    <span className="font-normal text-[#596B70]">(Read-only · Auto-resolved)</span>
                   </label>
                   <input
-                    disabled={userRole !== 'admin'}
-                    value={docGoogleCalendarId}
-                    onChange={(e) => setDocGoogleCalendarId(e.target.value)}
-                    placeholder="e.g., doctor@clinic.com or c_abc123...@group.calendar.google.com"
-                    className="w-full px-3.5 py-2.5 text-sm font-mono-data text-[#103B3E] bg-white border border-[#DDE4DF] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#164E52]/20 focus:border-[#164E52] disabled:bg-[#FAF9F5] disabled:text-[#596B70]"
+                    readOnly
+                    value={resolvedDocModalCalendar?.calendarId || ''}
+                    placeholder={
+                      loadingCalendarMappings
+                        ? 'Resolving calendar mapping…'
+                        : 'No canonical Google Calendar mapping found'
+                    }
+                    className="w-full px-3.5 py-2.5 text-sm font-mono-data text-[#596B70] bg-[#FAF9F5] border border-[#DDE4DF] rounded-xl focus:outline-none cursor-default"
                   />
                   <p className="text-[11px] text-[#596B70] mt-1">
-                    Leave blank for now to connect this doctor&apos;s Google Calendar later.
+                    Automatically controlled by the canonical doctor-to-calendar mapping and cannot
+                    be edited manually.
                   </p>
                 </div>
               </div>

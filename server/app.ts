@@ -24,7 +24,10 @@ import {
   getAppointmentRescheduleUrl,
   rescheduleAppointment,
 } from './services/rescheduleCancelService.ts';
-import { listConfiguredDoctorCalendars } from './config/doctorCalendars.ts';
+import {
+  listConfiguredDoctorCalendars,
+  listDoctorCalendarMappings,
+} from './config/doctorCalendars.ts';
 import {
   followupQueueSchema,
   followupStopSchema,
@@ -155,6 +158,27 @@ app.post('/api/n8n/lead-intake', async (req: Request, res: Response) => {
 
   const out = await submitLeadIntake(parsed.data);
   res.status(out.statusCode).json(out.body);
+});
+
+// B0. Canonical Doctor-to-Calendar Mappings (Read-only, Verified Staff / Admin Only)
+app.get('/api/calendar/doctor-mappings', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedStaffOrAdminRequest(
+    req,
+    'view doctor calendar mappings',
+  );
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({
+      ok: false,
+      code: 'UNAUTHORIZED',
+      error: authResult.error,
+    });
+    return;
+  }
+
+  res.status(200).json({
+    ok: true,
+    mappings: listDoctorCalendarMappings(),
+  });
 });
 
 // B. Google Calendar Availability Integration
