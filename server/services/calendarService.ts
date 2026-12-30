@@ -106,32 +106,79 @@ export async function checkAvailability(input: z.infer<typeof availabilityReques
   );
 
   const parsed = result.parsedBody;
-  const available = Boolean(
-    result.ok && parsed && parsed.available === true && parsed.status !== 'unavailable',
+  const isUpstreamErrorStatus =
+    typeof parsed?.status === 'string' && parsed.status.trim().toLowerCase() === 'error';
+  const hasValidPayload = Boolean(
+    parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof parsed.available === 'boolean' &&
+      !isUpstreamErrorStatus,
   );
-  const status = !result.ok
+  const checkOk = result.ok && hasValidPayload;
+  const isAuthFailure = result.httpStatus === 401 || result.httpStatus === 403;
+
+  const available = Boolean(
+    checkOk && parsed && parsed.available === true && parsed.status !== 'unavailable',
+  );
+  const status = !checkOk
     ? 'error'
     : available
       ? 'available'
-      : typeof parsed?.status === 'string'
-        ? parsed.status
+      : typeof parsed?.status === 'string' && parsed.status.trim()
+        ? parsed.status.trim()
         : 'unavailable';
 
-  const message =
-    typeof parsed?.message === 'string' && parsed.message.trim()
-      ? parsed.message.trim()
-      : !result.ok
-        ? `Unable to verify ${resolvedDoctor.doctorName}'s Google Calendar availability right now.`
-        : available
-          ? `${resolvedDoctor.doctorName} is currently available for that time. Availability is not a confirmed booking.`
-          : `${resolvedDoctor.doctorName} is unavailable for that time. Please choose another date or time.`;
+  let code: string | undefined;
+  let errorDetails = '';
+  let message: string;
+
+  if (!checkOk) {
+    if (isAuthFailure) {
+      code = 'WEBHOOK_AUTH_FAILED';
+      errorDetails = `Availability webhook authentication failed (HTTP ${result.httpStatus}).`;
+      message = `Unable to verify ${resolvedDoctor.doctorName}'s Google Calendar availability right now due to an authentication issue.`;
+    } else if (result.timedOut) {
+      code = 'AVAILABILITY_TIMEOUT';
+      errorDetails = 'Availability webhook request timed out.';
+      message = `Live calendar verification for ${resolvedDoctor.doctorName} timed out right now.`;
+    } else if (result.httpStatus === 0) {
+      code = 'AVAILABILITY_UNREACHABLE';
+      errorDetails = 'Unable to reach the availability webhook endpoint.';
+      message = `Unable to reach ${resolvedDoctor.doctorName}'s Google Calendar availability service right now.`;
+    } else if (result.ok && !hasValidPayload) {
+      code = 'INVALID_RESPONSE';
+      errorDetails = 'Availability webhook returned an invalid or incomplete response.';
+      message = `Unable to verify ${resolvedDoctor.doctorName}'s Google Calendar availability right now.`;
+    } else {
+      code = 'AVAILABILITY_CHECK_FAILED';
+      errorDetails = result.httpStatus
+        ? `Availability webhook returned HTTP ${result.httpStatus}.`
+        : 'Availability webhook returned an error.';
+      message = `Unable to verify ${resolvedDoctor.doctorName}'s Google Calendar availability right now.`;
+    }
+
+    console.warn('[availability] verification failed', {
+      executionId: result.executionId,
+      doctorId: resolvedDoctor.doctorId,
+      httpStatus: result.httpStatus,
+      code,
+    });
+  } else if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+    message = parsed.message.trim();
+  } else if (available) {
+    message = `${resolvedDoctor.doctorName} is currently available for that time. Availability is not a confirmed booking.`;
+  } else {
+    message = `${resolvedDoctor.doctorName} is unavailable for that time. Please choose another date or time.`;
+  }
 
   return {
-    statusCode: result.ok ? 200 : 502,
+    statusCode: checkOk ? 200 : 502,
     body: {
-      ok: result.ok,
+      ok: checkOk,
       available,
       status,
+      ...(code ? { code } : {}),
       doctorId: resolvedDoctor.doctorId,
       doctorName: resolvedDoctor.doctorName,
       calendarId: resolvedDoctor.calendarId,
@@ -139,11 +186,10 @@ export async function checkAvailability(input: z.infer<typeof availabilityReques
       endAt: typeof parsed?.endAt === 'string' ? parsed.endAt : input.endAt,
       bookingConfirmed: false as const, // Availability check NEVER confirms a booking
       message,
-      errorDetails: result.errorDetails,
+      errorDetails,
       executionId: result.executionId,
       httpStatus: result.httpStatus,
-      endpointUrl: url,
-      rawResponse: parsed ?? (result.rawText ? result.rawText.slice(0, 1000) : null),
+      ...(checkOk ? { endpointUrl: url, rawResponse: parsed } : {}),
     },
   };
 }

@@ -83,6 +83,7 @@ export function PublicBookingPage({
 }: Props) {
   const formRef = useRef<HTMLDivElement>(null);
   const availReqIdRef = useRef(0);
+  const availAbortRef = useRef<AbortController | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<string>('');
   const [selectedService, setSelectedService] = useState<string>('');
   const [fullName, setFullName] = useState('');
@@ -231,6 +232,9 @@ export function PublicBookingPage({
       setSelectedDoctorId('');
       setDoctorSlots([]);
       availReqIdRef.current += 1;
+      availAbortRef.current?.abort();
+      availAbortRef.current = null;
+      setCheckingAvailability(false);
       setAvailability(null);
       setDoctorLocalStatus(null);
       setAvailabilityError('');
@@ -269,8 +273,18 @@ export function PublicBookingPage({
     };
   }, [selectedDoctorId]);
 
+  useEffect(() => {
+    return () => {
+      availAbortRef.current?.abort();
+      availAbortRef.current = null;
+    };
+  }, []);
+
   function clearAvailability() {
     availReqIdRef.current += 1;
+    availAbortRef.current?.abort();
+    availAbortRef.current = null;
+    setCheckingAvailability(false);
     setAvailability(null);
     setDoctorLocalStatus(null);
     setAvailabilityError('');
@@ -329,6 +343,8 @@ export function PublicBookingPage({
       }
 
       const reqId = ++availReqIdRef.current;
+      availAbortRef.current?.abort();
+      availAbortRef.current = null;
       setAvailability(null);
       setAvailabilityError('');
       setConflictMessage('');
@@ -354,31 +370,44 @@ export function PublicBookingPage({
 
       const range = buildSlotIsoRange(preferredDate, preferredTime, timezone, durationMinutes);
       if (!range) {
+        setCheckingAvailability(false);
         setAvailabilityError('Invalid date or time selection.');
         return;
       }
 
       // 2. Automatic live Google Calendar availability check via n8n
+      const controller = new AbortController();
+      availAbortRef.current = controller;
       setCheckingAvailability(true);
       try {
-        const res = await checkAppointmentAvailability({
-          startAt: range.startAt,
-          endAt: range.endAt,
-          timezone,
-          customerName: fullName.trim() || 'Guest',
-          service: selectedService,
-          doctorId: selectedDoctor?.doctorId || '',
-          doctorName: selectedDoctor?.name || '',
-        });
-        if (reqId !== availReqIdRef.current) return;
+        const res = await checkAppointmentAvailability(
+          {
+            startAt: range.startAt,
+            endAt: range.endAt,
+            timezone,
+            customerName: fullName.trim() || 'Guest',
+            service: selectedService,
+            doctorId: selectedDoctor?.doctorId || '',
+            doctorName: selectedDoctor?.name || '',
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || reqId !== availReqIdRef.current) return;
         setAvailability(res);
       } catch (err) {
-        if (reqId !== availReqIdRef.current) return;
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === 'AbortError') ||
+          reqId !== availReqIdRef.current
+        ) {
+          return;
+        }
         setAvailabilityError(
           err instanceof Error ? err.message : 'Unable to check live availability right now.',
         );
       } finally {
         if (reqId === availReqIdRef.current) {
+          availAbortRef.current = null;
           setCheckingAvailability(false);
         }
       }
@@ -438,7 +467,10 @@ export function PublicBookingPage({
       return;
     }
 
-    if (attemptDirectBook && !availability?.available) {
+    if (
+      attemptDirectBook &&
+      (!availability?.ok || availability.status === 'error' || !availability.available)
+    ) {
       setSubmitError('Check slot availability before booking directly.');
       return;
     }
@@ -1375,50 +1407,88 @@ export function PublicBookingPage({
                   ) : null}
 
                   {/* Automatic Doctor Schedule Status */}
-                  {checkingAvailability ? (
-                    <div className="p-3.5 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] text-xs text-[#3D4F54] flex items-center gap-2.5">
-                      <Loader2 className="w-4 h-4 animate-spin text-[#164E52] shrink-0" />
-                      <span>
-                        Checking {selectedDoctor ? `${selectedDoctor.name}'s` : 'clinic'} availability automatically…
-                      </span>
-                    </div>
-                  ) : doctorLocalStatus && !doctorLocalStatus.available ? (
-                    <div className="p-3.5 rounded-xl border bg-red-50/80 border-red-200 text-red-900 text-xs flex items-start gap-2.5">
-                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                      <div>
-                        <p className="font-semibold">Dentist Unavailable at Selected Time</p>
-                        <p className="mt-0.5">{doctorLocalStatus.message}</p>
-                      </div>
-                    </div>
-                  ) : availability ? (
-                    <div
-                      className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 ${
-                        availability.available
-                          ? 'bg-[#DCEAE3]/45 border-[#B7D2C5] text-[#103B3E]'
-                          : 'bg-red-50/80 border-red-200 text-red-900'
-                      }`}
-                    >
-                      {availability.available ? (
-                        <CheckCircle2 className="w-4 h-4 text-[#164E52] shrink-0 mt-0.5" />
-                      ) : (
-                        <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                      )}
-                      <div>
-                        <p className="font-semibold">
-                          {availability.available
-                            ? `${selectedDoctor ? `${selectedDoctor.name} Available` : 'Time Available'} (Not Yet Confirmed)`
-                            : 'Time Unavailable'}
-                        </p>
-                        <p className="mt-0.5">{availability.message}</p>
-                      </div>
-                    </div>
-                  ) : null}
+                  {(() => {
+                    if (checkingAvailability) {
+                      return (
+                        <div className="p-3.5 rounded-xl border border-[#E4E9E5] bg-[#FAF9F5] text-xs text-[#3D4F54] flex items-center gap-2.5">
+                          <Loader2 className="w-4 h-4 animate-spin text-[#164E52] shrink-0" />
+                          <span>
+                            Checking {selectedDoctor ? `${selectedDoctor.name}'s` : 'clinic'} availability automatically…
+                          </span>
+                        </div>
+                      );
+                    }
 
-                  {availabilityError ? (
-                    <div className="p-3.5 bg-amber-50/80 border border-amber-200 rounded-xl text-xs text-amber-900">
-                      {availabilityError} You can still submit an appointment request below.
-                    </div>
-                  ) : null}
+                    if (doctorLocalStatus && !doctorLocalStatus.available) {
+                      return (
+                        <div className="p-3.5 rounded-xl border bg-red-50/80 border-red-200 text-red-900 text-xs flex items-start gap-2.5">
+                          <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                          <div>
+                            <p className="font-semibold">Dentist Unavailable at Selected Time</p>
+                            <p className="mt-0.5">{doctorLocalStatus.message}</p>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const checkFailed = availability
+                      ? !availability.ok || availability.status === 'error'
+                      : false;
+                    const isAvailable = Boolean(availability && !checkFailed && availability.available);
+
+                    if (availability && isAvailable) {
+                      return (
+                        <div className="p-3.5 rounded-xl border text-xs flex items-start gap-2.5 bg-[#DCEAE3]/45 border-[#B7D2C5] text-[#103B3E]">
+                          <CheckCircle2 className="w-4 h-4 text-[#164E52] shrink-0 mt-0.5" />
+                          <div>
+                            <p className="font-semibold">
+                              {selectedDoctor ? `${selectedDoctor.name} Available` : 'Time Available'} (Not Yet Confirmed)
+                            </p>
+                            <p className="mt-0.5">{availability.message}</p>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (availability && !checkFailed && !availability.available) {
+                      return (
+                        <div className="p-3.5 rounded-xl border text-xs flex items-start gap-2.5 bg-red-50/80 border-red-200 text-red-900">
+                          <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                          <div>
+                            <p className="font-semibold">Time Unavailable</p>
+                            <p className="mt-0.5">{availability.message}</p>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const failureMessage = availabilityError
+                      ? availabilityError
+                      : checkFailed
+                        ? availability?.message ||
+                          'Unable to verify live Google Calendar availability right now.'
+                        : '';
+
+                    if (failureMessage) {
+                      const hasFallbackNote = /submit an appointment request/i.test(failureMessage);
+                      return (
+                        <div className="p-3.5 rounded-xl border bg-amber-50/80 border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <div>
+                            <p className="font-semibold">Could Not Verify Live Availability</p>
+                            <p className="mt-0.5">
+                              {failureMessage}
+                              {hasFallbackNote
+                                ? ''
+                                : ' You can still submit an appointment request below.'}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return null;
+                  })()}
 
                   {conflictMessage ? (
                     <div className="p-3.5 bg-red-50/80 border border-red-200 rounded-xl text-xs text-red-900 flex items-start gap-2">
@@ -1492,7 +1562,10 @@ export function PublicBookingPage({
                       type="button"
                       disabled={
                         submitting ||
-                        !availability?.available ||
+                        checkingAvailability ||
+                        !availability?.ok ||
+                        availability.status === 'error' ||
+                        !availability.available ||
                         Boolean(doctorLocalStatus && !doctorLocalStatus.available)
                       }
                       onClick={() => void handleSubmitFlow(true)}

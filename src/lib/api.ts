@@ -81,25 +81,61 @@ export async function submitLeadToN8n(
   return data;
 }
 
-export async function checkAppointmentAvailability(payload: {
-  startAt: string;
-  endAt: string;
-  timezone: string;
-  customerName: string;
-  service: string;
-  doctorId?: string;
-  doctorName?: string;
-}): Promise<AvailabilityResponse> {
+export async function checkAppointmentAvailability(
+  payload: {
+    startAt: string;
+    endAt: string;
+    timezone: string;
+    customerName: string;
+    service: string;
+    doctorId?: string;
+    doctorName?: string;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<AvailabilityResponse> {
   const response = await fetch('/api/calendar/availability', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    signal: options?.signal,
   });
-  const data = (await response.json()) as AvailabilityResponse & { error?: string };
-  if (!response.ok && !data.executionId) {
-    throw new Error(data.error || `Availability check failed (HTTP ${response.status})`);
+
+  const rawText = await response.text();
+  let parsed: unknown = null;
+  if (rawText.trim()) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error(
+        'We received an invalid response while checking live calendar availability.',
+      );
+    }
   }
-  return data;
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      response.ok
+        ? 'We received an invalid response while checking live calendar availability.'
+        : `Unable to verify live calendar availability right now (HTTP ${response.status}).`,
+    );
+  }
+
+  const data = parsed as Partial<AvailabilityResponse> & { error?: string };
+  if (!response.ok && !data.executionId) {
+    throw new Error(
+      typeof data.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : `Unable to verify live calendar availability right now (HTTP ${response.status}).`,
+    );
+  }
+
+  if (typeof data.ok !== 'boolean' || typeof data.available !== 'boolean') {
+    throw new Error(
+      'We received an invalid response while checking live calendar availability.',
+    );
+  }
+
+  return data as AvailabilityResponse;
 }
 
 export async function bookAppointmentViaN8n(payload: {
