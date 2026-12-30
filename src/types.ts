@@ -90,8 +90,10 @@ export interface AppointmentRecord {
   timezone: string;
   startAt: string;
   endAt: string;
+  calendarId?: string;
   calendarEventId: string;
   calendarEventUrl: string;
+  needsCalendarReview?: boolean;
   status: AppointmentStatus;
   bookingConfirmed: boolean;
   notes: string;
@@ -308,6 +310,8 @@ export interface IntegrationStatus {
   n8nTestUrl: string;
   n8nAvailabilityUrl: string;
   n8nAppointmentBookUrl: string;
+  n8nAppointmentRescheduleUrl?: string;
+  n8nAppointmentCancelUrl?: string;
   n8nFollowupQueueUrl: string;
   n8nFollowupStopUrl: string;
   n8nAuthHeaderConfigured: boolean;
@@ -317,6 +321,8 @@ export interface IntegrationStatus {
   calendarBookConfigured: boolean;
   calendarRescheduleConfigured: boolean;
   calendarCancelConfigured: boolean;
+  doctorCalendarsConfigured?: boolean;
+  doctorCalendarsCount?: number;
   hubspotNote: string;
   recentCallbackEvents: Array<{
     executionId: string;
@@ -338,6 +344,10 @@ export interface AvailabilityResponse {
   ok: boolean;
   available: boolean;
   status: string;
+  code?: string;
+  doctorId?: string;
+  doctorName?: string;
+  calendarId?: string;
   startAt: string;
   endAt: string;
   bookingConfirmed: false;
@@ -352,14 +362,69 @@ export interface AppointmentBookResponse {
   duplicate: boolean;
   unavailable: boolean;
   bookingConfirmed: boolean;
+  partialSuccess?: boolean;
+  emailSent?: boolean;
+  emailError?: string;
+  warning?: string;
+  code?: string;
   appointmentStatus: string;
   leadId: string;
+  doctorId?: string;
+  doctorName?: string;
+  calendarId?: string;
   calendarEventId: string;
   calendarEventUrl: string;
   message: string;
   errorDetails?: string;
   executionId: string;
   httpStatus: number;
+}
+
+export interface AppointmentRescheduleResponse {
+  ok: boolean;
+  calendarUpdated: boolean;
+  emailSent: boolean;
+  partialSuccess?: boolean;
+  emailError?: string;
+  warning?: string;
+  code?: string;
+  requestId?: string;
+  appointmentId: string;
+  doctorId?: string;
+  doctorName?: string;
+  calendarId?: string;
+  calendarEventId: string;
+  calendarEventUrl?: string;
+  startAt?: string;
+  endAt?: string;
+  originalAppointmentPreserved?: boolean;
+  message: string;
+  errorDetails?: string;
+  executionId?: string;
+  httpStatus?: number;
+}
+
+export interface AppointmentCancelResponse {
+  ok: boolean;
+  cancelled: boolean;
+  alreadyCancelled: boolean;
+  calendarUpdated: boolean;
+  emailSent: boolean;
+  partialSuccess?: boolean;
+  emailError?: string;
+  warning?: string;
+  code?: string;
+  requestId?: string;
+  appointmentId: string;
+  doctorId?: string;
+  doctorName?: string;
+  calendarId?: string;
+  calendarEventId: string;
+  originalAppointmentPreserved?: boolean;
+  message: string;
+  errorDetails?: string;
+  executionId?: string;
+  httpStatus?: number;
 }
 
 export interface FollowupQueueResponse {

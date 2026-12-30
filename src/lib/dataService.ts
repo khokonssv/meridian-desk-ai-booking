@@ -220,8 +220,10 @@ export async function persistPublicIntakeBatch(input: {
   followupQueueStatus: 'none' | 'queued' | 'stopped' | 'failed' | 'blocked';
   followUpOptOut: boolean;
   leadStatus: LeadStatus;
+  calendarId?: string;
   calendarEventId: string;
   calendarEventUrl: string;
+  needsCalendarReview?: boolean;
   bookingConfirmed: boolean;
   doctorId?: string;
   doctorName?: string;
@@ -233,6 +235,11 @@ export async function persistPublicIntakeBatch(input: {
   const confirmed = Boolean(input.bookingConfirmed && input.calendarEventId.trim().length > 0);
   const cleanDoctorId = sanitizeString(input.doctorId || '', 128);
   const cleanDoctorName = sanitizeString(input.doctorName || '', 120);
+  const cleanCalendarId = sanitizeString(input.calendarId || '', 200);
+  const needsCalendarReview =
+    typeof input.needsCalendarReview === 'boolean'
+      ? input.needsCalendarReview
+      : !cleanDoctorId;
 
   const leadData: LeadRecord = {
     leadId: sanitizeString(input.leadId, 128),
@@ -273,8 +280,10 @@ export async function persistPublicIntakeBatch(input: {
     timezone: leadData.timezone,
     startAt: sanitizeString(input.startAt, 50),
     endAt: sanitizeString(input.endAt, 50),
+    ...(cleanCalendarId ? { calendarId: cleanCalendarId } : {}),
     calendarEventId: sanitizeString(input.calendarEventId, 200),
     calendarEventUrl: sanitizeString(input.calendarEventUrl, 600),
+    ...(needsCalendarReview ? { needsCalendarReview: true } : {}),
     status: confirmed ? 'Confirmed' : 'Requested',
     bookingConfirmed: confirmed,
     notes: '',
@@ -541,8 +550,10 @@ export async function updateAppointment(
     startAt: string;
     endAt: string;
     service: string;
+    calendarId: string;
     calendarEventId: string;
     calendarEventUrl: string;
+    needsCalendarReview: boolean;
     status: AppointmentStatus;
     bookingConfirmed: boolean;
     notes: string;
@@ -628,6 +639,7 @@ export function extractDateTimeInZone(
  */
 export async function syncAcceptedProposalToFirestore(input: {
   leadId: string;
+  calendarId?: string;
   calendarEventId: string;
   calendarEventUrl: string;
   proposedStart: string;
@@ -704,12 +716,18 @@ export async function syncAcceptedProposalToFirestore(input: {
   const preserveConfirmed = Boolean(confirmed && (existing.bookingConfirmed || confirmed));
   const safeTimezone = sanitizeString(slotParts.timeZone, 80);
 
+  const effectiveCalendarId = sanitizeString(
+    (input.calendarId || '').trim() || (existing.calendarId || '').trim(),
+    200,
+  );
+
   await updateAppointment(existing.appointmentId, {
     preferredDate: sanitizeString(slotParts.preferredDate, 20),
     preferredTime: sanitizeString(slotParts.preferredTime, 30),
     timezone: safeTimezone,
     startAt,
     endAt,
+    ...(effectiveCalendarId ? { calendarId: effectiveCalendarId } : {}),
     calendarEventId: effectiveEventId,
     calendarEventUrl: effectiveEventUrl,
     status: 'Rescheduled',

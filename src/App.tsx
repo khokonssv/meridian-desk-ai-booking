@@ -1498,6 +1498,7 @@ function AppShell() {
           {section === 'calendar' ? (
             <CalendarView
               appointments={appointments}
+              doctors={doctors}
               integrationStatus={integrationStatus}
             />
           ) : null}

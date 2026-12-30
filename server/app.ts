@@ -17,6 +17,15 @@ import {
   getAppointmentBookUrl,
 } from './services/appointmentService.ts';
 import {
+  appointmentCancelSchema,
+  appointmentRescheduleSchema,
+  cancelAppointment,
+  getAppointmentCancelUrl,
+  getAppointmentRescheduleUrl,
+  rescheduleAppointment,
+} from './services/rescheduleCancelService.ts';
+import { listConfiguredDoctorCalendars } from './config/doctorCalendars.ts';
+import {
   followupQueueSchema,
   followupStopSchema,
   getFollowupQueueUrl,
@@ -56,7 +65,10 @@ import {
   n8nLogsQuerySchema,
   recordCapturedError,
 } from './services/n8nExecutionsService.ts';
-import { verifyVerifiedAdminRequest } from './services/firebaseAuthVerify.ts';
+import {
+  verifyVerifiedAdminRequest,
+  verifyVerifiedStaffOrAdminRequest,
+} from './services/firebaseAuthVerify.ts';
 
 function timingSafeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -102,6 +114,8 @@ app.get('/api/integrations/status', (_req: Request, res: Response) => {
     n8nTestUrl: getLeadIntakeUrl('test'),
     n8nAvailabilityUrl: getCalendarAvailabilityUrl(),
     n8nAppointmentBookUrl: getAppointmentBookUrl(),
+    n8nAppointmentRescheduleUrl: getAppointmentRescheduleUrl(),
+    n8nAppointmentCancelUrl: getAppointmentCancelUrl(),
     n8nFollowupQueueUrl: getFollowupQueueUrl(),
     n8nFollowupStopUrl: getFollowupStopUrl(),
     n8nDoctorOnboardingConfigured: true,
@@ -117,8 +131,10 @@ app.get('/api/integrations/status', (_req: Request, res: Response) => {
     followupWebhookConfigured: true,
     calendarAvailabilityConfigured: true,
     calendarBookConfigured: true,
-    calendarRescheduleConfigured: Boolean(process.env.CALENDAR_RESCHEDULE_WEBHOOK_URL?.trim()),
-    calendarCancelConfigured: Boolean(process.env.CALENDAR_CANCEL_WEBHOOK_URL?.trim()),
+    calendarRescheduleConfigured: Boolean(getAppointmentRescheduleUrl()),
+    calendarCancelConfigured: Boolean(getAppointmentCancelUrl()),
+    doctorCalendarsConfigured: listConfiguredDoctorCalendars().every((d) => d.configured),
+    doctorCalendarsCount: listConfiguredDoctorCalendars().length,
     hubspotNote:
       'HubSpot contact sync runs inside your n8n lead-intake workflow and is reflected by the crmSaved field returned by the webhook.',
     recentCallbackEvents: recentCallbackEvents.slice(0, 20),
@@ -166,6 +182,8 @@ app.get('/api/calendar/availability', async (req: Request, res: Response) => {
     timezone: req.query.timezone || 'America/New_York',
     customerName: req.query.customerName || 'Guest',
     service: req.query.service || 'Consultation',
+    doctorId: typeof req.query.doctorId === 'string' ? req.query.doctorId : '',
+    doctorName: typeof req.query.doctorName === 'string' ? req.query.doctorName : '',
   });
   if (!parsed.success) {
     res.status(400).json({
@@ -200,21 +218,74 @@ app.post('/api/appointments/book', async (req: Request, res: Response) => {
   res.status(out.statusCode).json(out.body);
 });
 
-// Future Reschedule / Cancel endpoints (not yet provided)
-app.patch('/api/appointments/reschedule', (_req: Request, res: Response) => {
-  res.status(501).json({
-    ok: false,
-    connected: Boolean(process.env.CALENDAR_RESCHEDULE_WEBHOOK_URL?.trim()),
-    message: 'Google Calendar reschedule webhook is not yet configured.',
-  });
+// C2. Appointment Reschedule (Verified Staff / Admin Only)
+app.patch('/api/appointments/reschedule', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedStaffOrAdminRequest(req, 'reschedule appointments');
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({
+      ok: false,
+      calendarUpdated: false,
+      emailSent: false,
+      code: 'UNAUTHORIZED',
+      error: authResult.error,
+      message: authResult.error,
+    });
+    return;
+  }
+
+  const parsed = appointmentRescheduleSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      calendarUpdated: false,
+      emailSent: false,
+      code: 'INVALID_REQUEST',
+      error: 'Validation failed for reschedule request.',
+      message: 'Please provide valid appointment, doctor, event ID, and ISO start/end times.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await rescheduleAppointment(parsed.data);
+  res.status(out.statusCode).json(out.body);
 });
 
-app.delete('/api/appointments/cancel', (_req: Request, res: Response) => {
-  res.status(501).json({
-    ok: false,
-    connected: Boolean(process.env.CALENDAR_CANCEL_WEBHOOK_URL?.trim()),
-    message: 'Google Calendar cancellation webhook is not yet configured.',
-  });
+// C3. Appointment Cancellation (Verified Staff / Admin Only, Idempotent)
+app.delete('/api/appointments/cancel', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedStaffOrAdminRequest(req, 'cancel appointments');
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({
+      ok: false,
+      cancelled: false,
+      alreadyCancelled: false,
+      calendarUpdated: false,
+      emailSent: false,
+      code: 'UNAUTHORIZED',
+      error: authResult.error,
+      message: authResult.error,
+    });
+    return;
+  }
+
+  const parsed = appointmentCancelSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      cancelled: false,
+      alreadyCancelled: false,
+      calendarUpdated: false,
+      emailSent: false,
+      code: 'INVALID_REQUEST',
+      error: 'Validation failed for cancellation request.',
+      message: 'Please provide valid appointment, event ID, and patient details.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const out = await cancelAppointment(parsed.data);
+  res.status(out.statusCode).json(out.body);
 });
 
 // D. Automated Follow-Up Queue Integration

@@ -124,3 +124,63 @@ export async function verifyVerifiedAdminRequest(
 
   return { ok: true, uid: decoded.uid, email, role: 'admin' };
 }
+
+export type StaffOrAdminAuthResult =
+  | { ok: true; uid: string; email: string; role: 'admin' | 'manager' | 'staff' }
+  | { ok: false; statusCode: 401 | 403; error: string };
+
+/**
+ * Verifies a Firebase ID token and enforces that the caller has a verified email
+ * address and a clinic staff role ('admin', 'manager', or 'staff').
+ */
+export async function verifyVerifiedStaffOrAdminRequest(
+  req: Request,
+  actionDescription = 'manage calendar appointments',
+): Promise<StaffOrAdminAuthResult> {
+  const header = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  const idToken = match?.[1]?.trim() || '';
+  if (!idToken) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'Missing Authorization Bearer token.',
+    };
+  }
+
+  let decoded: DecodedIdToken;
+  try {
+    decoded = await getAdminAuth().verifyIdToken(idToken);
+  } catch {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'Invalid or expired Firebase ID token.',
+    };
+  }
+
+  const email = (decoded.email || '').trim().toLowerCase();
+  if (!decoded.email_verified) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: `Email verification is required to ${actionDescription}.`,
+    };
+  }
+
+  if (email === BOOTSTRAPPED_ADMIN_EMAIL) {
+    return { ok: true, uid: decoded.uid, email, role: 'admin' };
+  }
+
+  const role = await fetchCallerRoleFromFirestoreRest(decoded.uid, idToken);
+  if (role === 'admin' || role === 'manager' || role === 'staff') {
+    return { ok: true, uid: decoded.uid, email, role };
+  }
+
+  return {
+    ok: false,
+    statusCode: 403,
+    error: `Only verified clinic staff or administrators can ${actionDescription}.`,
+  };
+}
+

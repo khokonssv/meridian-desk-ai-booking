@@ -1227,16 +1227,20 @@ export function DoctorDashboardView({
       });
 
       if (res.bookingConfirmed && res.calendarEventId) {
+        const savedDoctorId = res.doctorId || assignedDoc?.doctorId || '';
+        const savedDoctorName = res.doctorName || assignedDoc?.name || '';
         await updateAppointment(selectedAppt.appointmentId, {
           status: 'Confirmed',
           bookingConfirmed: true,
+          ...(res.calendarId ? { calendarId: res.calendarId } : {}),
           calendarEventId: res.calendarEventId,
           calendarEventUrl: res.calendarEventUrl || '',
+          needsCalendarReview: !savedDoctorId,
           startAt: range.startAt,
           endAt: range.endAt,
           notes: apptNotes.trim(),
-          doctorId: assignedDoc?.doctorId || '',
-          doctorName: assignedDoc?.name || '',
+          doctorId: savedDoctorId,
+          doctorName: savedDoctorName,
         });
         await updateLead(selectedAppt.leadId, {
           status: 'Booked',

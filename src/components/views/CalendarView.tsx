@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   CalendarDays,
   Check,
@@ -16,14 +17,70 @@ import {
 import { parseTimeToMinutes } from '../../lib/doctorAvailability';
 import { formatDateTime, formatIsoDateDisplay, getTodayIso } from '../../lib/formatters';
 import { AppointmentStatusSlot, StatusLabel } from '../StatusLabel';
-import type { AppointmentRecord, AppointmentStatus, IntegrationStatus } from '../../types';
+import type {
+  AppointmentRecord,
+  AppointmentStatus,
+  DoctorRecord,
+  IntegrationStatus,
+} from '../../types';
 
 interface Props {
   appointments: AppointmentRecord[];
+  doctors: DoctorRecord[];
   integrationStatus: IntegrationStatus | null;
 }
 
 type CalendarFilter = 'All' | AppointmentStatus;
+
+const DOCTOR_PALETTE = [
+  { dot: 'bg-emerald-600', text: 'text-emerald-800', soft: 'bg-emerald-50 border-emerald-200/80' },
+  { dot: 'bg-blue-600', text: 'text-blue-800', soft: 'bg-blue-50 border-blue-200/80' },
+  { dot: 'bg-amber-600', text: 'text-amber-800', soft: 'bg-amber-50 border-amber-200/80' },
+  { dot: 'bg-violet-600', text: 'text-violet-800', soft: 'bg-violet-50 border-violet-200/80' },
+  { dot: 'bg-rose-600', text: 'text-rose-800', soft: 'bg-rose-50 border-rose-200/80' },
+  { dot: 'bg-cyan-600', text: 'text-cyan-800', soft: 'bg-cyan-50 border-cyan-200/80' },
+] as const;
+
+const UNMAPPED_COLOR = {
+  dot: 'bg-orange-500',
+  text: 'text-orange-800',
+  soft: 'bg-orange-50 border-orange-200',
+};
+
+function getDoctorColorKey(doctorId?: string, doctorName?: string): string {
+  const raw = (doctorId || doctorName || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (raw.includes('aarav')) return 'doc_0';
+  if (raw.includes('sarah')) return 'doc_1';
+  if (raw.includes('mateo')) return 'doc_2';
+  if (raw.includes('nadia')) return 'doc_3';
+  if (raw.includes('ethan')) return 'doc_4';
+  return raw;
+}
+
+function getDoctorColor(
+  doctorId?: string,
+  doctorName?: string,
+  orderedKeys?: string[],
+): { dot: string; text: string; soft: string } {
+  if (!doctorId && !doctorName) return UNMAPPED_COLOR;
+  const key = getDoctorColorKey(doctorId, doctorName);
+  const presetMatch = /^doc_(\d)$/.exec(key);
+  if (presetMatch) return DOCTOR_PALETTE[Number(presetMatch[1]) % DOCTOR_PALETTE.length];
+  if (orderedKeys) {
+    const idx = orderedKeys.indexOf(key);
+    if (idx >= 0) return DOCTOR_PALETTE[idx % DOCTOR_PALETTE.length];
+  }
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return DOCTOR_PALETTE[hash % DOCTOR_PALETTE.length];
+}
+
+function needsManualReview(appt: AppointmentRecord): boolean {
+  return Boolean(appt.needsCalendarReview || (!appt.doctorId && !appt.doctorName));
+}
 
 const STATUS_DOT: Record<AppointmentStatus, string> = {
   Confirmed: 'bg-emerald-500',
@@ -80,7 +137,7 @@ function toIsoDate(year: number, monthZeroIdx: number, day: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-export function CalendarView({ appointments, integrationStatus }: Props) {
+export function CalendarView({ appointments, doctors, integrationStatus }: Props) {
   const todayIso = getTodayIso();
   const [monthCursor, setMonthCursor] = useState(() => {
     const now = new Date();
@@ -88,6 +145,7 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
   });
   const [selectedDay, setSelectedDay] = useState(todayIso);
   const [statusFilter, setStatusFilter] = useState<CalendarFilter>('All');
+  const [doctorFilter, setDoctorFilter] = useState<string>('ALL');
 
   // Popup state: either showing full patient details for a clicked slot, or day schedule list.
   const [activeAppointment, setActiveAppointment] = useState<AppointmentRecord | null>(null);
@@ -124,10 +182,61 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
     monthCursor,
   );
 
+  const doctorOptions = useMemo(() => {
+    const byKey = new Map<string, { value: string; label: string; colorKey: string }>();
+    for (const d of doctors) {
+      const value = d.doctorId || d.name;
+      if (!value) continue;
+      byKey.set(value, {
+        value,
+        label: d.name,
+        colorKey: getDoctorColorKey(d.doctorId, d.name),
+      });
+    }
+    for (const appt of appointments) {
+      if (!appt.doctorId && !appt.doctorName) continue;
+      const value = appt.doctorId || appt.doctorName || '';
+      if (!value || byKey.has(value)) continue;
+      byKey.set(value, {
+        value,
+        label: appt.doctorName || appt.doctorId || 'Doctor',
+        colorKey: getDoctorColorKey(appt.doctorId, appt.doctorName),
+      });
+    }
+    return Array.from(byKey.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }, [doctors, appointments]);
+
+  const orderedDoctorColorKeys = useMemo(
+    () => doctorOptions.map((o) => o.colorKey),
+    [doctorOptions],
+  );
+
+  const unmappedCount = useMemo(
+    () => appointments.filter((a) => needsManualReview(a)).length,
+    [appointments],
+  );
+
+  const doctorFilteredAppointments = useMemo(() => {
+    if (doctorFilter === 'ALL') return appointments;
+    if (doctorFilter === 'UNMAPPED') {
+      return appointments.filter((a) => needsManualReview(a));
+    }
+    return appointments.filter(
+      (a) => a.doctorId === doctorFilter || (!a.doctorId && a.doctorName === doctorFilter),
+    );
+  }, [appointments, doctorFilter]);
+
   const filteredAppointments = useMemo(() => {
-    if (statusFilter === 'All') return appointments;
-    return appointments.filter((a) => a.status === statusFilter);
-  }, [appointments, statusFilter]);
+    const list =
+      statusFilter === 'All'
+        ? doctorFilteredAppointments
+        : doctorFilteredAppointments.filter((a) => a.status === statusFilter);
+    return [...list].sort((a, b) => {
+      const dateCmp = (a.preferredDate || '').localeCompare(b.preferredDate || '');
+      if (dateCmp !== 0) return dateCmp;
+      return sortBySlotTime(a, b);
+    });
+  }, [doctorFilteredAppointments, statusFilter]);
 
   const appointmentsByDate = useMemo(() => {
     const map = new Map<string, AppointmentRecord[]>();
@@ -151,7 +260,7 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
     let pending = 0;
     let completed = 0;
     let noShow = 0;
-    for (const appt of appointments) {
+    for (const appt of doctorFilteredAppointments) {
       if (!appt.preferredDate?.startsWith(monthPrefix)) continue;
       total += 1;
       if (appt.status === 'Confirmed') confirmed += 1;
@@ -161,7 +270,7 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
       else if (appt.status === 'Requested' || appt.status === 'Pending Confirmation') pending += 1;
     }
     return { total, confirmed, rescheduled, pending, completed, noShow };
-  }, [appointments, monthPrefix]);
+  }, [doctorFilteredAppointments, monthPrefix]);
 
   const selectedDayItems = useMemo(
     () => appointmentsByDate.get(selectedDay) || [],
@@ -295,6 +404,27 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            {/* Doctor Calendar Filter */}
+            <label className="sr-only" htmlFor="calendar-doctor-filter">
+              Filter by doctor
+            </label>
+            <select
+              id="calendar-doctor-filter"
+              value={doctorFilter}
+              onChange={(e) => setDoctorFilter(e.target.value)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 cursor-pointer"
+            >
+              <option value="ALL">All Doctors ({appointments.length})</option>
+              {doctorOptions.map((doc) => (
+                <option key={doc.value} value={doc.value}>
+                  {doc.label}
+                </option>
+              ))}
+              {unmappedCount > 0 ? (
+                <option value="UNMAPPED">Needs Manual Review ({unmappedCount})</option>
+              ) : null}
+            </select>
+
             {/* Interactive Status Filter */}
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
               {filterOptions.map((opt) => (
@@ -411,29 +541,45 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
 
                 {/* Slot Previews */}
                 <div className="space-y-1 flex-1 min-w-0">
-                  {visibleSlots.map((appt) => (
-                    <button
-                      key={appt.appointmentId}
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openPatientPopup(appt);
-                      }}
-                      title={`${appt.preferredTime} · ${appt.fullName} · ${appt.service} (${appt.status}${appt.status === 'Rescheduled' && appt.bookingConfirmed ? ', Patient Confirmed' : ''})`}
-                      className={`w-full flex items-center gap-1.5 px-1.5 py-1 rounded-md border text-left text-[11px] leading-tight transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${SLOT_SURFACE[appt.status] || 'bg-slate-100 border-slate-200 text-slate-800'}`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${STATUS_DOT[appt.status] || 'bg-slate-400'}`}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate min-w-0">
-                        <span className="font-semibold tabular-nums hidden md:inline">
-                          {appt.preferredTime.replace(':00 ', '')}{' '}
+                  {visibleSlots.map((appt) => {
+                    const docColor = getDoctorColor(
+                      appt.doctorId,
+                      appt.doctorName,
+                      orderedDoctorColorKeys,
+                    );
+                    const unmapped = needsManualReview(appt);
+                    return (
+                      <button
+                        key={appt.appointmentId}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openPatientPopup(appt);
+                        }}
+                        title={`${appt.preferredTime} · ${appt.fullName} · ${appt.doctorName || 'Unassigned (manual review)'} · ${appt.service} (${appt.status}${appt.status === 'Rescheduled' && appt.bookingConfirmed ? ', Patient Confirmed' : ''})`}
+                        className={`w-full flex items-center gap-1.5 px-1.5 py-1 rounded-md border text-left text-[11px] leading-tight transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${SLOT_SURFACE[appt.status] || 'bg-slate-100 border-slate-200 text-slate-800'}`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${unmapped ? 'bg-orange-500' : docColor.dot}`}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate min-w-0 flex-1">
+                          <span className="font-semibold tabular-nums hidden md:inline">
+                            {appt.preferredTime.replace(':00 ', '')}{' '}
+                          </span>
+                          <span>{appt.fullName}</span>
+                          {appt.doctorName ? (
+                            <span className="hidden xl:inline text-[10px] opacity-75">
+                              {' '}
+                              · {appt.doctorName.replace(/^Dr\.?\s+/i, '').split(' ')[0]}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-orange-700 font-medium"> · Review</span>
+                          )}
                         </span>
-                        <span>{appt.fullName}</span>
-                      </span>
-                    </button>
-                  ))}
+                      </button>
+                    );
+                  })}
 
                   {hiddenCount > 0 ? (
                     <button
@@ -456,7 +602,39 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
           })}
         </div>
 
-        {/* Status Legend */}
+        {/* Doctor & Status Legend */}
+        <div className="px-5 py-2.5 bg-slate-50/60 border-b border-slate-100 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] text-slate-600">
+          <span className="font-semibold text-slate-500 uppercase tracking-wide text-[10px]">
+            Doctors
+          </span>
+          {doctorOptions.map((doc) => {
+            const c = getDoctorColor(doc.value, doc.label, orderedDoctorColorKeys);
+            const active = doctorFilter === doc.value;
+            return (
+              <button
+                key={doc.value}
+                type="button"
+                onClick={() => setDoctorFilter(active ? 'ALL' : doc.value)}
+                className={`inline-flex items-center gap-1.5 cursor-pointer hover:text-slate-900 ${
+                  active ? 'font-semibold text-slate-900 underline underline-offset-2' : ''
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${c.dot}`} aria-hidden="true" />
+                {doc.label}
+              </button>
+            );
+          })}
+          {unmappedCount > 0 ? (
+            <button
+              type="button"
+              onClick={() => setDoctorFilter(doctorFilter === 'UNMAPPED' ? 'ALL' : 'UNMAPPED')}
+              className="inline-flex items-center gap-1 text-orange-700 font-medium hover:underline cursor-pointer"
+            >
+              <AlertTriangle className="w-3 h-3" />
+              Needs review ({unmappedCount})
+            </button>
+          ) : null}
+        </div>
         <div className="px-5 py-2.5 bg-slate-50/60 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px] text-slate-500">
           {(
             [
@@ -474,7 +652,7 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
             </span>
           ))}
           <span className="sm:ml-auto text-slate-400">
-            Click any appointment slot to view full patient details
+            Combined view of all doctor calendars · Click any slot for details
           </span>
         </div>
       </div>
@@ -514,35 +692,64 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
           </p>
         ) : (
           <div className="divide-y divide-slate-100">
-            {selectedDayItems.map((appt) => (
-              <button
-                key={appt.appointmentId}
-                type="button"
-                onClick={() => openPatientPopup(appt)}
-                className="w-full px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors cursor-pointer"
-              >
-                <div className="flex items-start sm:items-center gap-4 min-w-0">
-                  <span className="text-xs font-semibold text-slate-900 tabular-nums w-20 shrink-0">
-                    {appt.preferredTime}
-                  </span>
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-900 truncate">{appt.fullName}</p>
-                    <p className="text-xs text-slate-500 truncate mt-0.5">
-                      {appt.service}
-                      {appt.doctorName ? ` · ${appt.doctorName}` : ''}
-                      {appt.email ? ` · ${appt.email}` : ''}
-                    </p>
+            {selectedDayItems.map((appt) => {
+              const docColor = getDoctorColor(
+                appt.doctorId,
+                appt.doctorName,
+                orderedDoctorColorKeys,
+              );
+              const unmapped = needsManualReview(appt);
+              return (
+                <button
+                  key={appt.appointmentId}
+                  type="button"
+                  onClick={() => openPatientPopup(appt)}
+                  className="w-full px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-start sm:items-center gap-4 min-w-0">
+                    <span className="text-xs font-semibold text-slate-900 tabular-nums w-20 shrink-0">
+                      {appt.preferredTime}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-900 truncate flex items-center gap-2">
+                        <span>{appt.fullName}</span>
+                        {unmapped ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-orange-700">
+                            <AlertTriangle className="w-3 h-3" />
+                            Manual review
+                          </span>
+                        ) : null}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                        <span>{appt.service}</span>
+                        {appt.doctorName ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className={`inline-flex items-center gap-1 font-medium ${docColor.text}`}>
+                              <span className={`w-1.5 h-1.5 rounded-full ${docColor.dot}`} />
+                              {appt.doctorName}
+                            </span>
+                          </>
+                        ) : null}
+                        {appt.email ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{appt.email}</span>
+                          </>
+                        ) : null}
+                      </p>
+                    </div>
                   </div>
-                </div>
-                <div className="shrink-0 pl-24 sm:pl-0">
-                  <AppointmentStatusSlot
-                    status={appt.status}
-                    bookingConfirmed={Boolean(appt.bookingConfirmed)}
-                    align="right"
-                  />
-                </div>
-              </button>
-            ))}
+                  <div className="shrink-0 pl-24 sm:pl-0">
+                    <AppointmentStatusSlot
+                      status={appt.status}
+                      bookingConfirmed={Boolean(appt.bookingConfirmed)}
+                      align="right"
+                    />
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -849,6 +1056,12 @@ export function CalendarView({ appointments, integrationStatus }: Props) {
                     <span className="text-slate-500">Lead ID</span>
                     <span className="font-mono-data text-slate-900 truncate">
                       {activeAppointment.leadId || '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 sm:col-span-2">
+                    <span className="text-slate-500 shrink-0">Doctor Calendar ID</span>
+                    <span className="font-mono-data text-slate-900 truncate">
+                      {activeAppointment.calendarId || 'Unmapped (legacy or pending)'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2 sm:col-span-2">

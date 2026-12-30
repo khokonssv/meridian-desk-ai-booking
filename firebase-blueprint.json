@@ -222,6 +222,11 @@
           "type": "string",
           "maxLength": 50
         },
+        "calendarId": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Doctor-specific Google Calendar ID where the appointment event lives."
+        },
         "calendarEventId": {
           "type": "string",
           "maxLength": 200
@@ -229,6 +234,10 @@
         "calendarEventUrl": {
           "type": "string",
           "maxLength": 600
+        },
+        "needsCalendarReview": {
+          "type": "boolean",
+          "description": "True when an appointment lacks a verified doctor calendar mapping and needs manual review."
         },
         "status": {
           "type": "string",

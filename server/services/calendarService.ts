@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { resolveDoctorCalendar } from '../config/doctorCalendars.ts';
 import { postJsonWebhook } from './webhookClient.ts';
 
 export const DEFAULT_AVAILABILITY_URL =
@@ -30,6 +31,7 @@ export async function checkAvailability(input: z.infer<typeof availabilityReques
         ok: false,
         available: false,
         status: 'invalid',
+        code: 'INVALID_RANGE',
         startAt: input.startAt,
         endAt: input.endAt,
         bookingConfirmed: false as const,
@@ -41,16 +43,60 @@ export async function checkAvailability(input: z.infer<typeof availabilityReques
     };
   }
 
+  if (!input.doctorId.trim() && !input.doctorName.trim()) {
+    return {
+      statusCode: 400,
+      body: {
+        ok: false,
+        available: false,
+        status: 'invalid_doctor',
+        code: 'DOCTOR_REQUIRED',
+        startAt: input.startAt,
+        endAt: input.endAt,
+        bookingConfirmed: false as const,
+        message: 'Please select a doctor before checking availability.',
+        errorDetails: 'doctorId or doctorName is required.',
+        executionId: `avail_nodoctor_${Date.now()}`,
+        httpStatus: 400,
+      },
+    };
+  }
+
+  const resolvedDoctor = resolveDoctorCalendar({
+    doctorId: input.doctorId,
+    doctorName: input.doctorName,
+  });
+
+  if (!resolvedDoctor) {
+    return {
+      statusCode: 400,
+      body: {
+        ok: false,
+        available: false,
+        status: 'invalid_doctor',
+        code: 'INVALID_DOCTOR',
+        startAt: input.startAt,
+        endAt: input.endAt,
+        bookingConfirmed: false as const,
+        message: 'The selected doctor is not linked to an active Google Calendar. Please choose an active clinic doctor.',
+        errorDetails: `No Google Calendar mapping found for doctorId="${input.doctorId}" doctorName="${input.doctorName}".`,
+        executionId: `avail_baddoc_${Date.now()}`,
+        httpStatus: 400,
+      },
+    };
+  }
+
   const result = await postJsonWebhook(
     url,
     {
+      doctorId: resolvedDoctor.doctorId,
+      doctorName: resolvedDoctor.doctorName,
+      calendarId: resolvedDoctor.calendarId,
       startAt: input.startAt,
       endAt: input.endAt,
       timezone: input.timezone,
       customerName: input.customerName || 'Guest',
       service: input.service,
-      ...(input.doctorId ? { doctorId: input.doctorId } : {}),
-      ...(input.doctorName ? { doctorName: input.doctorName } : {}),
     },
     {
       timeoutMs: 15_000,
@@ -75,10 +121,10 @@ export async function checkAvailability(input: z.infer<typeof availabilityReques
     typeof parsed?.message === 'string' && parsed.message.trim()
       ? parsed.message.trim()
       : !result.ok
-        ? 'Unable to verify live Google Calendar availability right now.'
+        ? `Unable to verify ${resolvedDoctor.doctorName}'s Google Calendar availability right now.`
         : available
-          ? 'That time is currently available. Availability is not a confirmed booking.'
-          : 'That time is unavailable. Please choose another date or time.';
+          ? `${resolvedDoctor.doctorName} is currently available for that time. Availability is not a confirmed booking.`
+          : `${resolvedDoctor.doctorName} is unavailable for that time. Please choose another date or time.`;
 
   return {
     statusCode: result.ok ? 200 : 502,
@@ -86,6 +132,9 @@ export async function checkAvailability(input: z.infer<typeof availabilityReques
       ok: result.ok,
       available,
       status,
+      doctorId: resolvedDoctor.doctorId,
+      doctorName: resolvedDoctor.doctorName,
+      calendarId: resolvedDoctor.calendarId,
       startAt: typeof parsed?.startAt === 'string' ? parsed.startAt : input.startAt,
       endAt: typeof parsed?.endAt === 'string' ? parsed.endAt : input.endAt,
       bookingConfirmed: false as const, // Availability check NEVER confirms a booking

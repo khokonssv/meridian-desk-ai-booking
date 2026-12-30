@@ -1,5 +1,7 @@
 import type {
   AppointmentBookResponse,
+  AppointmentCancelResponse,
+  AppointmentRescheduleResponse,
   AvailabilityResponse,
   FollowupQueueResponse,
   FollowupStopResponse,
@@ -124,6 +126,100 @@ export async function bookAppointmentViaN8n(payload: {
     throw new Error(data.error || `Booking failed (HTTP ${response.status})`);
   }
   return data;
+}
+
+export async function rescheduleAppointmentViaN8n(
+  idToken: string,
+  payload: {
+    appointmentId: string;
+    leadId?: string;
+    doctorId?: string;
+    doctorName?: string;
+    calendarId?: string;
+    calendarEventId: string;
+    requestId?: string;
+    startAt: string;
+    endAt: string;
+    timezone: string;
+    fullName: string;
+    email: string;
+    phone?: string;
+    service?: string;
+    notes?: string;
+  },
+): Promise<AppointmentRescheduleResponse> {
+  const response = await fetch('/api/appointments/reschedule', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json().catch(() => ({}))) as AppointmentRescheduleResponse & {
+    error?: string;
+  };
+  if (!response.ok && !data.message && !data.error) {
+    throw new Error(`Reschedule failed (HTTP ${response.status})`);
+  }
+  return {
+    ...data,
+    ok: Boolean(response.ok && data.ok),
+    calendarUpdated: Boolean(data.calendarUpdated),
+    emailSent: Boolean(data.emailSent),
+    appointmentId: data.appointmentId || payload.appointmentId,
+    calendarEventId: data.calendarEventId || payload.calendarEventId,
+    message: data.message || data.error || `Reschedule failed (HTTP ${response.status})`,
+    httpStatus: data.httpStatus ?? response.status,
+  };
+}
+
+export async function cancelAppointmentViaN8n(
+  idToken: string,
+  payload: {
+    appointmentId: string;
+    leadId?: string;
+    doctorId?: string;
+    doctorName?: string;
+    calendarId?: string;
+    calendarEventId: string;
+    requestId?: string;
+    reason?: string;
+    fullName: string;
+    email: string;
+    phone?: string;
+    service?: string;
+    startAt?: string;
+    endAt?: string;
+    timezone?: string;
+  },
+): Promise<AppointmentCancelResponse> {
+  const response = await fetch('/api/appointments/cancel', {
+    method: 'DELETE',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json().catch(() => ({}))) as AppointmentCancelResponse & {
+    error?: string;
+  };
+  if (!response.ok && !data.message && !data.error) {
+    throw new Error(`Cancellation failed (HTTP ${response.status})`);
+  }
+  return {
+    ...data,
+    ok: Boolean(response.ok && data.ok),
+    cancelled: Boolean(data.cancelled),
+    alreadyCancelled: Boolean(data.alreadyCancelled),
+    calendarUpdated: Boolean(data.calendarUpdated),
+    emailSent: Boolean(data.emailSent),
+    appointmentId: data.appointmentId || payload.appointmentId,
+    calendarEventId: data.calendarEventId || payload.calendarEventId,
+    message: data.message || data.error || `Cancellation failed (HTTP ${response.status})`,
+    httpStatus: data.httpStatus ?? response.status,
+  };
 }
 
 export async function queueFollowupViaN8n(payload: {

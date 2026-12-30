@@ -1,6 +1,24 @@
 import { useMemo, useState } from 'react';
-import { Search, List, CalendarDays, X, Loader2, Trash2, ExternalLink, CalendarCheck } from 'lucide-react';
-import { bookAppointmentViaN8n, stopFollowupViaN8n } from '../../lib/api';
+import {
+  Search,
+  List,
+  CalendarDays,
+  X,
+  Loader2,
+  Trash2,
+  ExternalLink,
+  CalendarCheck,
+  CalendarClock,
+  Ban,
+  AlertTriangle,
+} from 'lucide-react';
+import {
+  bookAppointmentViaN8n,
+  cancelAppointmentViaN8n,
+  rescheduleAppointmentViaN8n,
+  stopFollowupViaN8n,
+} from '../../lib/api';
+import { auth } from '../../lib/firebase';
 import {
   createDoctorSlot,
   deleteAppointment,
@@ -10,7 +28,13 @@ import {
   updateLead,
 } from '../../lib/dataService';
 import { buildDeterministicSlotId } from '../../lib/doctorAvailability';
-import { buildSlotIsoRange, formatDateTime, formatIsoDateDisplay, generateId } from '../../lib/formatters';
+import {
+  buildSlotIsoRange,
+  formatDateTime,
+  formatIsoDateDisplay,
+  generateId,
+} from '../../lib/formatters';
+import { PREFERRED_TIME_SLOTS } from '../../data/defaultConfig';
 import { AppointmentStatusSlot, StatusLabel } from '../StatusLabel';
 import {
   canTransitionAppointmentStatus,
@@ -56,6 +80,12 @@ export function AppointmentsView({
   const [editNotes, setEditNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [booking, setBooking] = useState(false);
+  const [rescheduling, setRescheduling] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [showRescheduleBox, setShowRescheduleBox] = useState(false);
+  const [rescheduleDate, setRescheduleDate] = useState('');
+  const [rescheduleTime, setRescheduleTime] = useState(PREFERRED_TIME_SLOTS[0] || '10:00 AM');
+  const [cancelReason, setCancelReason] = useState('');
 
   const [monthCursor, setMonthCursor] = useState(() => {
     const now = new Date();
@@ -84,6 +114,10 @@ export function AppointmentsView({
     setEditEventId(appt.calendarEventId || '');
     setEditEventUrl(appt.calendarEventUrl || '');
     setEditNotes(appt.notes || '');
+    setShowRescheduleBox(false);
+    setRescheduleDate(appt.preferredDate || '');
+    setRescheduleTime(appt.preferredTime || PREFERRED_TIME_SLOTS[0] || '10:00 AM');
+    setCancelReason('');
   }
 
   async function handleBookCalendar() {
@@ -134,23 +168,27 @@ export function AppointmentsView({
       }
 
       if (res.bookingConfirmed && res.calendarEventId) {
+        const savedDoctorId = res.doctorId || assignedDoc?.doctorId || '';
+        const savedDoctorName = res.doctorName || assignedDoc?.name || '';
         await updateAppointment(selected.appointmentId, {
           status: 'Confirmed',
           bookingConfirmed: true,
+          ...(res.calendarId ? { calendarId: res.calendarId } : {}),
           calendarEventId: res.calendarEventId,
           calendarEventUrl: res.calendarEventUrl || '',
+          needsCalendarReview: !savedDoctorId,
           startAt: range.startAt,
           endAt: range.endAt,
           notes: editNotes.trim(),
-          doctorId: assignedDoc?.doctorId || '',
-          doctorName: assignedDoc?.name || '',
+          doctorId: savedDoctorId,
+          doctorName: savedDoctorName,
         });
         await updateLead(selected.leadId, {
           status: 'Booked',
           followUpOptOut: true,
           followupQueueStatus: 'stopped',
-          doctorId: assignedDoc?.doctorId || '',
-          doctorName: assignedDoc?.name || '',
+          doctorId: savedDoctorId,
+          doctorName: savedDoctorName,
         });
         if (assignedDoc && selected.preferredDate && selected.preferredTime) {
           const slotId = buildDeterministicSlotId(
@@ -168,7 +206,11 @@ export function AppointmentsView({
           }).catch(() => null);
         }
         await stopFollowupViaN8n({ leadId: selected.leadId, optedOut: true }).catch(() => null);
-        onToast('success', 'Appointment confirmed', res.message);
+        onToast(
+          res.emailSent === false ? 'info' : 'success',
+          res.emailSent === false ? 'Booked (email failed)' : 'Appointment confirmed',
+          res.message,
+        );
         setSelected(null);
         await onRefresh();
       } else {
@@ -178,6 +220,206 @@ export function AppointmentsView({
       onToast('error', 'Booking failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBooking(false);
+    }
+  }
+
+  async function handleCalendarReschedule() {
+    if (!selected || rescheduling) return;
+    if (!selected.calendarEventId) {
+      onToast('error', 'Missing Event ID', 'This appointment does not have a Google Calendar Event ID yet.');
+      return;
+    }
+    const tz = selected.timezone || 'America/New_York';
+    const assignedDoc = doctors.find((d) => d.doctorId === (editDoctorId || selected.doctorId));
+    const range = buildSlotIsoRange(
+      rescheduleDate,
+      rescheduleTime,
+      tz,
+      assignedDoc?.slotDurationMinutes || 60,
+    );
+    if (!range) {
+      onToast('error', 'Invalid time', 'Choose a valid date and time before rescheduling.');
+      return;
+    }
+
+    const user = auth.currentUser;
+    if (!user) {
+      onToast('error', 'Sign-in required', 'Please sign in again to reschedule appointments.');
+      return;
+    }
+
+    setRescheduling(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await rescheduleAppointmentViaN8n(idToken, {
+        appointmentId: selected.appointmentId,
+        leadId: selected.leadId,
+        doctorId: assignedDoc?.doctorId || selected.doctorId || '',
+        doctorName: assignedDoc?.name || selected.doctorName || '',
+        calendarId: selected.calendarId || '',
+        calendarEventId: selected.calendarEventId,
+        requestId: generateId('resch'),
+        startAt: range.startAt,
+        endAt: range.endAt,
+        timezone: tz,
+        fullName: selected.fullName,
+        email: selected.email,
+        phone: selected.phone,
+        service: selected.service,
+        notes: editNotes.trim() || selected.notes || '',
+      });
+
+      await recordAutomationLog({
+        executionId: res.executionId || generateId('exec'),
+        workflowName: 'Appointment Reschedule (Google Calendar)',
+        leadId: selected.leadId,
+        status: res.calendarUpdated ? 'Success' : 'Failed',
+        responseMessage: res.message,
+        errorDetails: res.errorDetails || res.emailError || '',
+        payloadSummary: `${selected.fullName} · ${assignedDoc?.name || selected.doctorName || 'Unmapped'} · ${range.startAt}`,
+        httpStatus: res.httpStatus || 0,
+        endpointType: 'production',
+      }).catch(() => null);
+
+      if (!res.ok || !res.calendarUpdated) {
+        onToast('error', 'Reschedule failed', res.message);
+        return;
+      }
+
+      // Only update Firestore after Google Calendar confirms success
+      await updateAppointment(selected.appointmentId, {
+        preferredDate: rescheduleDate,
+        preferredTime: rescheduleTime,
+        timezone: tz,
+        startAt: res.startAt || range.startAt,
+        endAt: res.endAt || range.endAt,
+        ...(res.calendarId ? { calendarId: res.calendarId } : {}),
+        calendarEventId: res.calendarEventId || selected.calendarEventId,
+        ...(res.calendarEventUrl ? { calendarEventUrl: res.calendarEventUrl } : {}),
+        status: 'Rescheduled',
+        bookingConfirmed: Boolean(selected.bookingConfirmed || res.calendarEventId),
+        notes: editNotes.trim(),
+      });
+
+      if (selected.doctorId && selected.preferredDate && selected.preferredTime) {
+        const oldSlotId = buildDeterministicSlotId(
+          selected.doctorId,
+          selected.preferredDate,
+          selected.preferredTime,
+        );
+        await deleteDoctorSlot(oldSlotId).catch(() => null);
+      }
+      const nextDocId = res.doctorId || assignedDoc?.doctorId || selected.doctorId || '';
+      if (nextDocId && rescheduleDate && rescheduleTime) {
+        const newSlotId = buildDeterministicSlotId(nextDocId, rescheduleDate, rescheduleTime);
+        await createDoctorSlot({
+          slotId: newSlotId,
+          doctorId: nextDocId,
+          date: rescheduleDate,
+          startAt: res.startAt || range.startAt,
+          endAt: res.endAt || range.endAt,
+          status: 'booked',
+        }).catch(() => null);
+      }
+
+      onToast(
+        res.emailSent ? 'success' : 'info',
+        res.emailSent ? 'Appointment rescheduled' : 'Rescheduled (email failed)',
+        res.message,
+      );
+      setSelected(null);
+      await onRefresh();
+    } catch (err) {
+      onToast('error', 'Reschedule failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setRescheduling(false);
+    }
+  }
+
+  async function handleCalendarCancel() {
+    if (!selected || cancelling) return;
+    if (!selected.calendarEventId) {
+      onToast('error', 'Missing Event ID', 'No Google Calendar event ID is linked; use Status -> Cancelled instead.');
+      return;
+    }
+
+    const user = auth.currentUser;
+    if (!user) {
+      onToast('error', 'Sign-in required', 'Please sign in again to cancel appointments.');
+      return;
+    }
+
+    setCancelling(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await cancelAppointmentViaN8n(idToken, {
+        appointmentId: selected.appointmentId,
+        leadId: selected.leadId,
+        doctorId: selected.doctorId || '',
+        doctorName: selected.doctorName || '',
+        calendarId: selected.calendarId || '',
+        calendarEventId: selected.calendarEventId,
+        requestId: generateId('cancel'),
+        reason: cancelReason.trim() || 'Cancelled from staff dashboard',
+        fullName: selected.fullName,
+        email: selected.email,
+        phone: selected.phone,
+        service: selected.service,
+        startAt: selected.startAt,
+        endAt: selected.endAt,
+        timezone: selected.timezone || 'America/New_York',
+      });
+
+      await recordAutomationLog({
+        executionId: res.executionId || generateId('exec'),
+        workflowName: 'Appointment Cancel (Google Calendar)',
+        leadId: selected.leadId,
+        status: res.cancelled ? 'Success' : 'Failed',
+        responseMessage: res.message,
+        errorDetails: res.errorDetails || res.emailError || '',
+        payloadSummary: `${selected.fullName} · ${selected.doctorName || 'Unmapped'} · ${selected.calendarEventId}`,
+        httpStatus: res.httpStatus || 0,
+        endpointType: 'production',
+      }).catch(() => null);
+
+      if (!res.ok || !res.cancelled) {
+        onToast('error', 'Cancellation failed', res.message);
+        return;
+      }
+
+      // Only update Firestore after Google Calendar confirms cancellation
+      await updateAppointment(selected.appointmentId, {
+        status: 'Cancelled',
+        bookingConfirmed: false,
+        notes: cancelReason.trim()
+          ? `${editNotes.trim() ? `${editNotes.trim()}\n` : ''}Cancelled: ${cancelReason.trim()}`
+          : editNotes.trim(),
+      });
+
+      if (selected.doctorId && selected.preferredDate && selected.preferredTime) {
+        const slotId = buildDeterministicSlotId(
+          selected.doctorId,
+          selected.preferredDate,
+          selected.preferredTime,
+        );
+        await deleteDoctorSlot(slotId).catch(() => null);
+      }
+
+      onToast(
+        res.emailSent || res.alreadyCancelled ? 'success' : 'info',
+        res.alreadyCancelled
+          ? 'Already cancelled'
+          : res.emailSent
+            ? 'Appointment cancelled'
+            : 'Cancelled (email failed)',
+        res.message,
+      );
+      setSelected(null);
+      await onRefresh();
+    } catch (err) {
+      onToast('error', 'Cancellation failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setCancelling(false);
     }
   }
 
@@ -220,6 +462,7 @@ export function AppointmentsView({
         calendarEventId: effectiveEventId,
         calendarEventUrl: effectiveEventUrl,
         bookingConfirmed: confirmed,
+        needsCalendarReview: !assignedDoc?.doctorId,
         notes: editNotes.trim(),
         doctorId: assignedDoc?.doctorId || '',
         doctorName: assignedDoc?.name || '',
@@ -492,7 +735,7 @@ export function AppointmentsView({
 
       {selected ? (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-6 space-y-5">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6 space-y-5">
             <div className="flex items-start justify-between border-b border-slate-200 pb-3">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">{selected.fullName}</h2>
@@ -530,6 +773,16 @@ export function AppointmentsView({
               </button>
             </div>
 
+            {selected.needsCalendarReview || (!selected.doctorId && !selected.doctorName) ? (
+              <div className="p-3 rounded-lg bg-orange-50 border border-orange-200 text-xs text-orange-900 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
+                <span>
+                  This appointment does not have a verified doctor calendar mapping. Assign an active
+                  doctor before updating Google Calendar.
+                </span>
+              </div>
+            ) : null}
+
             {selected.status !== 'Confirmed' &&
             selected.status !== 'Cancelled' &&
             !isAttendanceStatus(selected.status) &&
@@ -547,6 +800,82 @@ export function AppointmentsView({
                 )}
                 Book &amp; Confirm in Google Calendar (n8n)
               </button>
+            ) : null}
+
+            {selected.calendarEventId &&
+            selected.status !== 'Cancelled' &&
+            !isAttendanceStatus(selected.status) ? (
+              <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50/70 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    Google Calendar Actions
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowRescheduleBox((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 text-slate-800 rounded-md hover:bg-slate-100 cursor-pointer"
+                    >
+                      <CalendarClock className="w-3.5 h-3.5 text-amber-600" />
+                      Reschedule
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cancelling}
+                      onClick={() => void handleCalendarCancel()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-white border border-red-200 text-red-700 rounded-md hover:bg-red-50 disabled:opacity-60 cursor-pointer"
+                    >
+                      {cancelling ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Ban className="w-3.5 h-3.5" />
+                      )}
+                      Cancel Event
+                    </button>
+                  </div>
+                </div>
+
+                {showRescheduleBox ? (
+                  <div className="pt-2 border-t border-slate-200 space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="date"
+                        value={rescheduleDate}
+                        onChange={(e) => setRescheduleDate(e.target.value)}
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      />
+                      <select
+                        value={rescheduleTime}
+                        onChange={(e) => setRescheduleTime(e.target.value)}
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                      >
+                        {PREFERRED_TIME_SLOTS.map((slot) => (
+                          <option key={slot} value={slot}>
+                            {slot}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={rescheduling || !rescheduleDate}
+                      onClick={() => void handleCalendarReschedule()}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-amber-600 text-white rounded-md hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
+                    >
+                      {rescheduling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                      Confirm Reschedule on Google Calendar
+                    </button>
+                  </div>
+                ) : null}
+
+                <input
+                  type="text"
+                  value={cancelReason}
+                  onChange={(e) => setCancelReason(e.target.value)}
+                  placeholder="Optional cancellation reason (sent with cancellation request)"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
+                />
+              </div>
             ) : null}
 
             <div className="space-y-4">
@@ -600,6 +929,15 @@ export function AppointmentsView({
                   }
                   return null;
                 })()}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Doctor Google Calendar ID
+                </label>
+                <p className="w-full px-3 py-2 text-xs font-mono-data border border-slate-200 rounded-lg bg-slate-50 text-slate-600 break-all">
+                  {selected.calendarId || 'Unmapped (legacy record or not yet booked)'}
+                </p>
               </div>
 
               <div>

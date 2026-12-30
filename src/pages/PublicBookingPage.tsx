@@ -318,6 +318,16 @@ export function PublicBookingPage({
         return;
       }
 
+      if (doctors.length > 0 && !selectedDoctor) {
+        if (options?.requireDateError) {
+          setErrors((prev) => ({
+            ...prev,
+            doctor: 'Please choose your dentist before checking availability.',
+          }));
+        }
+        return;
+      }
+
       const reqId = ++availReqIdRef.current;
       setAvailability(null);
       setAvailabilityError('');
@@ -415,6 +425,11 @@ export function PublicBookingPage({
     const range = buildSlotIsoRange(preferredDate, preferredTime, timezone, durationMinutes);
     if (!range) {
       setSubmitError('Unable to compute appointment time range.');
+      return;
+    }
+
+    if (doctors.length > 0 && !selectedDoctor) {
+      setSubmitError('Please select a dentist before submitting or booking.');
       return;
     }
 
@@ -569,11 +584,13 @@ export function PublicBookingPage({
           followupQueueStatus,
           followUpOptOut: isConfirmed,
           leadStatus: isConfirmed ? 'Booked' : 'Appointment Requested',
+          calendarId: bookingResult?.calendarId || '',
           calendarEventId: bookingResult?.calendarEventId || '',
           calendarEventUrl: bookingResult?.calendarEventUrl || '',
+          needsCalendarReview: !(bookingResult?.doctorId || assignedDoctorId),
           bookingConfirmed: isConfirmed,
-          doctorId: assignedDoctorId,
-          doctorName: assignedDoctorName,
+          doctorId: bookingResult?.doctorId || assignedDoctorId,
+          doctorName: bookingResult?.doctorName || assignedDoctorName,
           webhookResult,
         });
         firestoreSaved = true;
@@ -808,6 +825,13 @@ export function PublicBookingPage({
                           ? 'Our team will confirm the available time shortly. This submission is an appointment request until confirmed by Google Calendar.'
                           : 'Our intake workflow returned an error. Please review the response note below or contact our clinic directly before assuming your request was received.'}
                     </p>
+                    {isBookingConfirmed && result.booking?.emailSent === false ? (
+                      <div className="mt-2 p-2.5 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-900">
+                        Your appointment IS confirmed on Google Calendar, but the confirmation email
+                        could not be sent ({result.booking.emailError || 'email delivery error'}).
+                        Please save your reference ID and do not rebook this slot.
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 
@@ -1217,7 +1241,11 @@ export function PublicBookingPage({
                     </h2>
                     <button
                       type="button"
-                      disabled={checkingAvailability || !preferredDate}
+                      disabled={
+                        checkingAvailability ||
+                        !preferredDate ||
+                        (doctors.length > 0 && !selectedDoctor)
+                      }
                       onClick={() => void handleCheckAvailability()}
                       className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium border border-[#CBD7D0] text-[#103B3E] rounded-lg bg-white hover:bg-[#FAF9F5] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                     >

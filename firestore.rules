@@ -140,8 +140,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'appointmentId', 'leadId', 'fullName', 'email', 'phone', 'service',
           'preferredDate', 'preferredTime', 'timezone', 'startAt', 'endAt',
-          'calendarEventId', 'calendarEventUrl', 'status', 'bookingConfirmed',
-          'notes', 'doctorId', 'doctorName', 'createdAt', 'updatedAt'
+          'calendarId', 'calendarEventId', 'calendarEventUrl', 'needsCalendarReview',
+          'status', 'bookingConfirmed', 'notes', 'doctorId', 'doctorName', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.appointmentId)
         && isValidId(data.leadId)
@@ -154,8 +154,10 @@ service cloud.firestore {
         && data.timezone is string && data.timezone.size() <= 80
         && data.startAt is string && data.startAt.size() <= 50
         && data.endAt is string && data.endAt.size() <= 50
+        && (!('calendarId' in data) || (data.calendarId is string && data.calendarId.size() <= 200))
         && data.calendarEventId is string && data.calendarEventId.size() <= 200
         && data.calendarEventUrl is string && data.calendarEventUrl.size() <= 600
+        && (!('needsCalendarReview' in data) || data.needsCalendarReview is bool)
         && data.status in ['Requested', 'Pending Confirmation', 'Confirmed', 'Rescheduled', 'Cancelled', 'Completed', 'No-show']
         && data.bookingConfirmed is bool
         && (!data.bookingConfirmed || data.calendarEventId.size() > 0)
@@ -548,8 +550,8 @@ service cloud.firestore {
                 existing().status != 'Cancelled' &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
                   'preferredDate', 'preferredTime', 'timezone', 'startAt', 'endAt', 'service',
-                  'calendarEventId', 'calendarEventUrl', 'status', 'bookingConfirmed', 'notes',
-                  'doctorId', 'doctorName', 'updatedAt'
+                  'calendarId', 'calendarEventId', 'calendarEventUrl', 'needsCalendarReview',
+                  'status', 'bookingConfirmed', 'notes', 'doctorId', 'doctorName', 'updatedAt'
                 ])
               )
             )

@@ -522,6 +522,7 @@ export function TimeProposalsView({
         try {
           const syncResult = await syncAcceptedProposalToFirestore({
             leadId: proposal.leadId,
+            calendarId: proposal.calendarId,
             calendarEventId: decisionRes.calendarEventId || proposal.calendarEventId,
             calendarEventUrl: decisionRes.calendarEventUrl || proposal.calendarEventUrl,
             proposedStart: decisionRes.updatedStart || proposal.proposedStart,
