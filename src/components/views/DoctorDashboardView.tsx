@@ -2663,90 +2663,98 @@ export function DoctorDashboardView({
                 })()}
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Google Calendar Event ID
-                </label>
-                {(() => {
-                  const eventId = (selectedAppt.calendarEventId || '').trim();
-                  return (
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50">
-                      {eventId ? (
-                        <span className="text-xs font-mono-data text-slate-900 break-all select-all">
-                          {eventId}
-                        </span>
-                      ) : (
-                        <span className="text-xs text-slate-400">Not created yet</span>
-                      )}
-                      {eventId ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleCopyCalendarValue(eventId, 'eventId', 'Event ID')
-                          }
-                          aria-label="Copy Google Calendar Event ID"
-                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
-                        >
-                          {copiedCalendarField === 'eventId' ? (
-                            <>
-                              <Check className="w-3 h-3 text-emerald-600" /> Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3 h-3" /> Copy
-                            </>
-                          )}
-                        </button>
-                      ) : null}
-                    </div>
-                  );
-                })()}
-              </div>
+              {(() => {
+                const eventId =
+                  typeof selectedAppt.calendarEventId === 'string'
+                    ? selectedAppt.calendarEventId.trim()
+                    : '';
+                const rawEventUrl =
+                  typeof selectedAppt.calendarEventUrl === 'string'
+                    ? selectedAppt.calendarEventUrl.trim()
+                    : '';
+                const eventUrl = (() => {
+                  if (!rawEventUrl) return '';
+                  try {
+                    const parsed = new URL(rawEventUrl);
+                    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+                      ? rawEventUrl
+                      : '';
+                  } catch {
+                    return '';
+                  }
+                })();
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Google Calendar Event URL
-                </label>
-                {(() => {
-                  const eventUrl = (selectedAppt.calendarEventUrl || '').trim();
-                  return (
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50">
-                      {eventUrl ? (
-                        <a
-                          href={eventUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-[#164E52] hover:text-[#103B3E] hover:underline truncate"
-                        >
-                          Open Google Calendar Event <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                        </a>
-                      ) : (
-                        <span className="text-xs text-slate-400">Not created yet</span>
-                      )}
-                      {eventUrl ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleCopyCalendarValue(eventUrl, 'eventUrl', 'Event URL')
-                          }
-                          aria-label="Copy Google Calendar Event URL"
-                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
-                        >
-                          {copiedCalendarField === 'eventUrl' ? (
-                            <>
-                              <Check className="w-3 h-3 text-emerald-600" /> Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3 h-3" /> Copy
-                            </>
-                          )}
-                        </button>
-                      ) : null}
-                    </div>
-                  );
-                })()}
-              </div>
+                return (
+                  <>
+                    {eventId ? (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Google Calendar Event ID
+                        </label>
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50">
+                          <span className="text-xs font-mono-data text-slate-900 break-all select-all">
+                            {eventId}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyCalendarValue(eventId, 'eventId', 'Event ID')
+                            }
+                            aria-label="Copy Google Calendar Event ID"
+                            className="shrink-0 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                          >
+                            {copiedCalendarField === 'eventId' ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-600" /> Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" /> Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {eventUrl ? (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">
+                          Google Calendar Event URL
+                        </label>
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50">
+                          <a
+                            href={eventUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#164E52] hover:text-[#103B3E] hover:underline truncate"
+                          >
+                            Open Google Calendar Event <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyCalendarValue(eventUrl, 'eventUrl', 'Event URL')
+                            }
+                            aria-label="Copy Google Calendar Event URL"
+                            className="shrink-0 inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                          >
+                            {copiedCalendarField === 'eventUrl' ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-600" /> Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" /> Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                );
+              })()}
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
