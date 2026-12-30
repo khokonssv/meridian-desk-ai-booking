@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Calendar,
   CalendarCheck,
+  CalendarDays,
   Camera,
   CheckCircle2,
   Clock,
@@ -57,6 +58,7 @@ import {
 } from '../../lib/appointmentStatus';
 import { ClinicDatePicker } from '../ui/ClinicDatePicker';
 import { ClinicSelect } from '../ui/ClinicSelect';
+import { DoctorCalendarPanel } from './DoctorCalendarPanel';
 import type {
   AppointmentRecord,
   AppointmentStatus,
@@ -72,7 +74,7 @@ import type {
   UserProfile,
 } from '../../types';
 
-type DoctorSection = 'overview' | 'appointments' | 'leads' | 'messages' | 'schedule' | 'profile';
+type DoctorSection = 'overview' | 'appointments' | 'calendar' | 'leads' | 'messages' | 'schedule' | 'profile';
 
 interface Props {
   doctor: DoctorRecord;
@@ -94,6 +96,7 @@ interface Props {
 const PORTAL_NAV: Array<{ id: DoctorSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'appointments', label: 'My Appointments', icon: CalendarCheck },
+  { id: 'calendar', label: 'My Calendar', icon: CalendarDays },
   { id: 'leads', label: 'My Leads', icon: Users },
   { id: 'schedule', label: 'My Schedule', icon: Calendar },
   { id: 'profile', label: 'My Profile', icon: UserCircle2 },
@@ -859,6 +862,13 @@ export function DoctorPortalView({
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    onClick={() => setSection('calendar')}
+                    className="px-3.5 py-2 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] bg-white rounded-xl hover:bg-[#FAF9F5] transition-colors cursor-pointer"
+                  >
+                    My Calendar
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setSection('schedule')}
                     className="px-3.5 py-2 text-xs font-medium border border-[#DDE4DF] text-[#103B3E] bg-white rounded-xl hover:bg-[#FAF9F5] transition-colors cursor-pointer"
                   >
@@ -1156,6 +1166,18 @@ export function DoctorPortalView({
                 )}
               </div>
             </div>
+          ) : null}
+
+          {/* ---------------- MY CALENDAR (LIVE, PRIVATE) ---------------- */}
+          {section === 'calendar' ? (
+            <DoctorCalendarPanel
+              doctor={doctor}
+              appointments={appointments}
+              doctorSlots={doctorSlots}
+              timezone={timezone}
+              onSelectAppointment={openApptDrawer}
+              onOpenSchedule={() => setSection('schedule')}
+            />
           ) : null}
 
           {/* ---------------- MY LEADS ---------------- */}

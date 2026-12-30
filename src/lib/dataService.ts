@@ -541,6 +541,65 @@ export async function listDoctorAppointments(doctorId: string): Promise<Appointm
   }
 }
 
+export function subscribeDoctorAppointments(
+  doctorId: string,
+  onUpdate: (appointments: AppointmentRecord[]) => void,
+  onError?: (error: Error) => void,
+): () => void {
+  const cleanDoctorId = sanitizeString(doctorId, 128);
+  if (!cleanDoctorId) return () => {};
+  const path = 'appointments';
+  const q = query(collection(doctorDb, path), where('doctorId', '==', cleanDoctorId), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows = snap.docs
+        .map((d) => d.data() as AppointmentRecord)
+        .filter((a) => a.doctorId === cleanDoctorId)
+        .sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+      onUpdate(rows);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    },
+  );
+}
+
+export function subscribeDoctorSlots(
+  doctorId: string,
+  onUpdate: (slots: DoctorSlotRecord[]) => void,
+  onError?: (error: Error) => void,
+): () => void {
+  const cleanDoctorId = sanitizeString(doctorId, 128);
+  if (!cleanDoctorId) return () => {};
+  const path = 'doctorSlots';
+  const q = query(collection(doctorDb, path), where('doctorId', '==', cleanDoctorId), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const rows = snap.docs
+        .map((d) => d.data() as DoctorSlotRecord)
+        .filter((s) => s.doctorId === cleanDoctorId);
+      onUpdate(rows);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        if (onError && wrapped instanceof Error) {
+          onError(wrapped);
+        }
+      }
+    },
+  );
+}
+
 export async function updateAppointment(
   appointmentId: string,
   updates: Partial<{

@@ -43,8 +43,10 @@ import {
   loadBusinessSettings,
   loadPublicSettings,
   subscribeAppointments,
+  subscribeDoctorAppointments,
   subscribeDoctorMessages,
   subscribeDoctorMessagesForDoctor,
+  subscribeDoctorSlots,
 } from './lib/dataService';
 import {
   auth,
@@ -201,6 +203,7 @@ function AppShell() {
   const seenProposalIdsRef = useRef<Set<string> | null>(null);
   const [openDoctorMessagesSignal, setOpenDoctorMessagesSignal] = useState(0);
   const seenDoctorMsgIdsRef = useRef<Set<string> | null>(null);
+  const seenDoctorApptIdsRef = useRef<Set<string> | null>(null);
   const [conversations, setConversations] = useState<ConversationRecord[]>([]);
   const [followups, setFollowups] = useState<FollowupRecord[]>([]);
   const [logs, setLogs] = useState<AutomationLogRecord[]>([]);
@@ -588,6 +591,61 @@ function AppShell() {
     return unsub;
   }, [doctorAuthReady, doctorUserUid, route, doctorUserRole, activePortalDoctorId]);
 
+  // Real-time Appointments & Slots listeners (Doctor Portal — strictly scoped to signed-in doctor)
+  useEffect(() => {
+    if (
+      !doctorAuthReady ||
+      !doctorUserUid ||
+      route !== '/doctor' ||
+      doctorUserRole !== 'doctor' ||
+      !activePortalDoctorId
+    ) {
+      seenDoctorApptIdsRef.current = null;
+      return;
+    }
+
+    const unsubAppts = subscribeDoctorAppointments(
+      activePortalDoctorId,
+      (rows) => {
+        if (seenDoctorApptIdsRef.current === null) {
+          seenDoctorApptIdsRef.current = new Set(rows.map((a) => a.appointmentId));
+        } else {
+          const seen = seenDoctorApptIdsRef.current;
+          const newlyAdded = rows.filter((a) => !seen.has(a.appointmentId));
+          for (const a of rows) seen.add(a.appointmentId);
+          if (newlyAdded.length > 0) {
+            const latest = newlyAdded[0];
+            pushToast(
+              'info',
+              'New patient appointment',
+              `${latest.fullName} · ${latest.preferredDate} ${latest.preferredTime}`.trim(),
+            );
+          }
+        }
+        setDocPortalAppts(rows);
+      },
+      (err) => {
+        console.warn('Doctor appointments live sync error:', err.message);
+      },
+    );
+
+    const unsubSlots = subscribeDoctorSlots(
+      activePortalDoctorId,
+      (rows) => {
+        setDocPortalSlots(rows);
+      },
+      (err) => {
+        console.warn('Doctor slots live sync error:', err.message);
+      },
+    );
+
+    return () => {
+      seenDoctorApptIdsRef.current = null;
+      unsubAppts();
+      unsubSlots();
+    };
+  }, [doctorAuthReady, doctorUserUid, route, doctorUserRole, activePortalDoctorId, pushToast]);
+
   // ---------- Staff Portal (/admin) Auth Handlers ----------
   async function handleEmailSignIn(email: string, password: string) {
     setSigningIn(true);
@@ -793,6 +851,7 @@ function AppShell() {
     setDocPortalAppts([]);
     setDocPortalSlots([]);
     setDocPortalMessages([]);
+    seenDoctorApptIdsRef.current = null;
   }
 
   // Public Booking Page (no auth required)
