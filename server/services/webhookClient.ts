@@ -31,10 +31,13 @@ export interface WebhookCallResult {
   ok: boolean;
   httpStatus: number;
   parsedBody: Record<string, unknown> | null;
+  rawJson?: unknown;
   rawText: string;
   errorDetails: string;
   executionId: string;
   timedOut: boolean;
+  durationMs: number;
+  failureStage?: 'config_url' | 'config_auth' | 'webhook_auth' | 'upstream_http' | 'timeout' | 'network' | 'upstream_ok_false';
 }
 
 export async function postJsonWebhook(
@@ -45,21 +48,26 @@ export async function postJsonWebhook(
     maxRetries?: number; // Only set >0 for safe idempotent checks like availability
     executionPrefix?: string;
     extraHeaders?: Record<string, string>;
+    requireWebhookSecret?: boolean;
   } = {},
 ): Promise<WebhookCallResult> {
   const executionId = createExecutionId(options.executionPrefix || 'exec');
   const timeoutMs = options.timeoutMs ?? 15_000;
   const maxRetries = options.maxRetries ?? 0;
+  const startedAt = Date.now();
 
   if (!isSafeExternalUrl(url)) {
     return {
       ok: false,
       httpStatus: 0,
       parsedBody: null,
+      rawJson: null,
       rawText: '',
       errorDetails: 'Webhook URL is invalid or not permitted.',
       executionId,
       timedOut: false,
+      durationMs: Date.now() - startedAt,
+      failureStage: 'config_url',
     };
   }
 
@@ -68,6 +76,20 @@ export async function postJsonWebhook(
     ...options.extraHeaders,
   };
   const webhookSecret = process.env.N8N_WEBHOOK_SECRET?.trim();
+  if (options.requireWebhookSecret && !webhookSecret) {
+    return {
+      ok: false,
+      httpStatus: 0,
+      parsedBody: null,
+      rawJson: null,
+      rawText: '',
+      errorDetails: 'Server environment variable N8N_WEBHOOK_SECRET is not configured.',
+      executionId,
+      timedOut: false,
+      durationMs: Date.now() - startedAt,
+      failureStage: 'config_auth',
+    };
+  }
   if (webhookSecret) {
     headers['X-Webhook-Secret'] = webhookSecret;
   }
@@ -88,11 +110,18 @@ export async function postJsonWebhook(
       clearTimeout(timer);
 
       const rawText = await response.text();
+      let rawJson: unknown = null;
       let parsedBody: Record<string, unknown> | null = null;
-      try {
-        parsedBody = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
-      } catch {
-        parsedBody = null;
+      if (rawText.trim()) {
+        try {
+          rawJson = JSON.parse(rawText);
+          if (rawJson && typeof rawJson === 'object' && !Array.isArray(rawJson)) {
+            parsedBody = rawJson as Record<string, unknown>;
+          }
+        } catch {
+          rawJson = null;
+          parsedBody = null;
+        }
       }
 
       const isTransient = response.status >= 502 && response.status <= 504;
@@ -101,7 +130,15 @@ export async function postJsonWebhook(
         continue;
       }
 
-      const ok = response.ok && (parsedBody ? parsedBody.ok !== false : true);
+      const upstreamOkFalse = parsedBody ? parsedBody.ok === false : false;
+      const ok = response.ok && !upstreamOkFalse;
+      const failureStage: WebhookCallResult['failureStage'] = ok
+        ? undefined
+        : response.status === 401 || response.status === 403
+          ? 'webhook_auth'
+          : !response.ok
+            ? 'upstream_http'
+            : 'upstream_ok_false';
       const errorDetails = ok
         ? ''
         : (
@@ -115,10 +152,13 @@ export async function postJsonWebhook(
         ok,
         httpStatus: response.status,
         parsedBody,
+        rawJson,
         rawText,
         errorDetails,
         executionId,
         timedOut: false,
+        durationMs: Date.now() - startedAt,
+        ...(failureStage ? { failureStage } : {}),
       };
     } catch (err) {
       clearTimeout(timer);
@@ -131,6 +171,7 @@ export async function postJsonWebhook(
         ok: false,
         httpStatus: 0,
         parsedBody: null,
+        rawJson: null,
         rawText: '',
         errorDetails: timedOut
           ? `Webhook request timed out after ${Math.round(timeoutMs / 1000)} seconds.`
@@ -139,6 +180,8 @@ export async function postJsonWebhook(
             : 'Unable to reach webhook endpoint.',
         executionId,
         timedOut,
+        durationMs: Date.now() - startedAt,
+        failureStage: timedOut ? 'timeout' : 'network',
       };
     }
   }

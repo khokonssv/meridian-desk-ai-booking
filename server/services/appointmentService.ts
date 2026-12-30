@@ -7,7 +7,11 @@ export const DEFAULT_APPOINTMENT_BOOK_URL =
   'https://parvj.sg-node8n.serverdoor.com/webhook/appointment-book';
 
 export function getAppointmentBookUrl(): string {
-  return process.env.N8N_APPOINTMENT_BOOK_URL?.trim() || DEFAULT_APPOINTMENT_BOOK_URL;
+  const explicit = process.env.N8N_APPOINTMENT_BOOK_URL?.trim();
+  if (explicit) return explicit;
+  const baseUrl = (process.env.N8N_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (baseUrl) return `${baseUrl}/webhook/appointment-book`;
+  return DEFAULT_APPOINTMENT_BOOK_URL;
 }
 
 export const appointmentBookSchema = z.object({
@@ -181,14 +185,14 @@ export async function bookAppointment(input: z.infer<typeof appointmentBookSchem
 
     if (!recheck.body.ok) {
       return {
-        statusCode: 502,
+        statusCode: recheck.statusCode >= 400 ? recheck.statusCode : 502,
         body: {
           ok: false,
           duplicate: false,
           unavailable: false,
           bookingConfirmed: false,
           appointmentStatus: 'requested',
-          code: 'AVAILABILITY_CHECK_FAILED',
+          code: recheck.body.code || 'AVAILABILITY_CHECK_FAILED',
           leadId: input.leadId,
           doctorId: resolvedDoctor.doctorId,
           doctorName: resolvedDoctor.doctorName,
@@ -242,7 +246,7 @@ export async function bookAppointment(input: z.infer<typeof appointmentBookSchem
         phone: input.phone,
         service: input.service,
         notes: input.notes,
-        doctorId: resolvedDoctor.doctorId,
+        doctorId: resolvedDoctor.canonicalDoctorId,
         doctorName: resolvedDoctor.doctorName,
         calendarId: resolvedDoctor.calendarId,
         startAt: input.startAt,
@@ -254,6 +258,7 @@ export async function bookAppointment(input: z.infer<typeof appointmentBookSchem
         timeoutMs: 20_000,
         maxRetries: 0, // Never automatically retry booking writes
         executionPrefix: 'book',
+        requireWebhookSecret: true,
       },
     );
 

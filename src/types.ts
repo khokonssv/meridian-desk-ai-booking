@@ -346,6 +346,7 @@ export interface AvailabilityResponse {
   status: string;
   code?: string;
   doctorId?: string;
+  canonicalDoctorId?: string;
   doctorName?: string;
   calendarId?: string;
   startAt: string;

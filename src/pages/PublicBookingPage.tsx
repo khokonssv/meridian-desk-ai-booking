@@ -1466,7 +1466,7 @@ export function PublicBookingPage({
                       ? availabilityError
                       : checkFailed
                         ? availability?.message ||
-                          'Unable to verify live Google Calendar availability right now.'
+                          "We couldn't verify this appointment time right now. Please try again."
                         : '';
 
                     if (failureMessage) {
@@ -1474,7 +1474,7 @@ export function PublicBookingPage({
                       return (
                         <div className="p-3.5 rounded-xl border bg-amber-50/80 border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
                           <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                          <div>
+                          <div className="flex-1 min-w-0">
                             <p className="font-semibold">Could Not Verify Live Availability</p>
                             <p className="mt-0.5">
                               {failureMessage}
@@ -1483,6 +1483,14 @@ export function PublicBookingPage({
                                 : ' You can still submit an appointment request below.'}
                             </p>
                           </div>
+                          <button
+                            type="button"
+                            disabled={checkingAvailability}
+                            onClick={() => void handleCheckAvailability()}
+                            className="shrink-0 px-2.5 py-1 rounded-lg border border-amber-300 bg-white text-amber-900 font-medium hover:bg-amber-100/70 disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            Retry check
+                          </button>
                         </div>
                       );
                     }

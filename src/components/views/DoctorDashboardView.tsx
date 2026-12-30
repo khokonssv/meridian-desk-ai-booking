@@ -865,6 +865,7 @@ export function DoctorDashboardView({
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '')
+      .replace(/^dr_+/, '')
       .slice(0, 50);
     const doctorId = editingDoctor?.doctorId || `dr_${slug || generateId('doc')}`;
 
