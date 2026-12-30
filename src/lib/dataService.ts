@@ -24,6 +24,7 @@ import type {
   AutomationLogRecord,
   BusinessSettings,
   ChatMessage,
+  ConversationMessageRecord,
   ConversationRecord,
   DoctorMessageCategory,
   DoctorMessageRecord,
@@ -31,6 +32,8 @@ import type {
   DoctorRecord,
   DoctorSlotRecord,
   DoctorSlotStatus,
+  EscalationEmailStatus,
+  EscalationEventRecord,
   FollowupRecord,
   FollowupStatus,
   LeadRecord,
@@ -38,11 +41,14 @@ import type {
   LiveReplyMessage,
   LiveReplyRecord,
   N8nLeadIntakeResponse,
+  OwnershipMode,
   PublicSettings,
+  SenderType,
   UserProfile,
   UserRole,
 } from '../types';
 import { buildDeterministicSlotId } from './doctorAvailability';
+import { normalizeEscalationEmails } from './escalationRecipients';
 import { db, doctorDb, getActiveDb, handleFirestoreError, OperationType } from './firebase';
 import { generateId, sanitizeString } from './formatters';
 
@@ -88,7 +94,17 @@ export async function loadBusinessSettings(): Promise<BusinessSettings> {
   try {
     const snap = await getDoc(doc(getActiveDb(), 'settings', 'business'));
     if (!snap.exists()) return DEFAULT_BUSINESS_SETTINGS;
-    return snap.data() as BusinessSettings;
+    const raw = snap.data() as BusinessSettings;
+    const { emails } = normalizeEscalationEmails({
+      escalationEmail: raw.escalationEmail,
+      escalationEmails: raw.escalationEmails,
+    });
+    return {
+      ...DEFAULT_BUSINESS_SETTINGS,
+      ...raw,
+      escalationEmail: emails[0] || sanitizeString(raw.escalationEmail || '', 200),
+      escalationEmails: emails,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
@@ -97,9 +113,14 @@ export async function loadBusinessSettings(): Promise<BusinessSettings> {
 export async function saveBusinessSettings(settings: BusinessSettings): Promise<void> {
   const path = 'settings/business';
   try {
+    const { emails } = normalizeEscalationEmails({
+      escalationEmail: settings.escalationEmail,
+      escalationEmails: settings.escalationEmails,
+    });
     await setDoc(doc(getActiveDb(), 'settings', 'business'), {
       n8nMode: settings.n8nMode === 'production' ? 'production' : 'test',
-      escalationEmail: sanitizeString(settings.escalationEmail, 200),
+      escalationEmail: sanitizeString(emails[0] || '', 200),
+      escalationEmails: emails.slice(0, 20),
       hubspotStatusNote: sanitizeString(settings.hubspotStatusNote, 500),
       emailAlerts: Boolean(settings.emailAlerts),
       escalationAlerts: Boolean(settings.escalationAlerts),
@@ -864,6 +885,36 @@ export async function listConversations(): Promise<ConversationRecord[]> {
   }
 }
 
+export function subscribeConversations(
+  onUpdate: (conversations: ConversationRecord[]) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  const path = 'conversations';
+  const q = query(collection(getActiveDb(), path), orderBy('updatedAt', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onUpdate(snap.docs.map((d) => d.data() as ConversationRecord));
+    },
+    (err) => {
+      if (onError) onError(err);
+      else console.warn('Conversation subscription unavailable:', err.code || err.message);
+    },
+  );
+}
+
+function serializeChatMessage(m: ChatMessage): Record<string, unknown> {
+  return {
+    id: sanitizeString(m.id, 64),
+    role: m.role,
+    text: sanitizeString(m.text, 4000),
+    timestamp: sanitizeString(m.timestamp, 40),
+    ...(m.senderType ? { senderType: m.senderType } : {}),
+    ...(m.senderId ? { senderId: sanitizeString(m.senderId, 128) } : {}),
+    ...(m.senderName ? { senderName: sanitizeString(m.senderName, 120) } : {}),
+  };
+}
+
 export async function createConversation(input: {
   conversationId: string;
   leadId: string;
@@ -893,6 +944,17 @@ export async function createConversation(input: {
   followupStatus?: string;
   optedOut?: boolean;
   replyChannelId?: string;
+  ownershipMode?: OwnershipMode;
+  assignedSupportUserId?: string;
+  assignedSupportName?: string;
+  handoffStatus?: string;
+  lastMessageAt?: string;
+  lastEscalationAt?: string;
+  escalationCount?: number;
+  currentHandoffCycleId?: string;
+  escalationEmailStatus?: EscalationEmailStatus;
+  escalationEmailError?: string;
+  lastEscalationEventId?: string;
 }): Promise<void> {
   const path = `conversations/${input.conversationId}`;
   try {
@@ -903,12 +965,7 @@ export async function createConversation(input: {
       leadId: sanitizeString(input.leadId, 128),
       customerName: sanitizeString(input.customerName, 120),
       customerEmail: sanitizeString(input.customerEmail, 200),
-      messages: input.messages.slice(-40).map((m) => ({
-        id: sanitizeString(m.id, 64),
-        role: m.role,
-        text: sanitizeString(m.text, 4000),
-        timestamp: sanitizeString(m.timestamp, 40),
-      })),
+      messages: input.messages.slice(-40).map(serializeChatMessage),
       intent: sanitizeString(input.intent, 120),
       readyToBook: Boolean(input.readyToBook),
       shouldEscalate: Boolean(input.shouldEscalate),
@@ -941,6 +998,35 @@ export async function createConversation(input: {
       ...(typeof input.optedOut === 'boolean' ? { optedOut: input.optedOut } : {}),
       ...(input.replyChannelId
         ? { replyChannelId: sanitizeString(input.replyChannelId, 128) }
+        : {}),
+      ...(input.ownershipMode ? { ownershipMode: input.ownershipMode } : {}),
+      ...(typeof input.assignedSupportUserId === 'string'
+        ? { assignedSupportUserId: sanitizeString(input.assignedSupportUserId, 128) }
+        : {}),
+      ...(typeof input.assignedSupportName === 'string'
+        ? { assignedSupportName: sanitizeString(input.assignedSupportName, 120) }
+        : {}),
+      ...(typeof input.handoffStatus === 'string'
+        ? { handoffStatus: sanitizeString(input.handoffStatus, 80) }
+        : {}),
+      ...(input.lastMessageAt ? { lastMessageAt: sanitizeString(input.lastMessageAt, 40) } : {}),
+      ...(input.lastEscalationAt
+        ? { lastEscalationAt: sanitizeString(input.lastEscalationAt, 40) }
+        : {}),
+      ...(typeof input.escalationCount === 'number'
+        ? { escalationCount: Math.max(0, Math.min(1000, Math.trunc(input.escalationCount))) }
+        : {}),
+      ...(typeof input.currentHandoffCycleId === 'string'
+        ? { currentHandoffCycleId: sanitizeString(input.currentHandoffCycleId, 128) }
+        : {}),
+      ...(input.escalationEmailStatus
+        ? { escalationEmailStatus: input.escalationEmailStatus }
+        : {}),
+      ...(typeof input.escalationEmailError === 'string'
+        ? { escalationEmailError: sanitizeString(input.escalationEmailError, 500) }
+        : {}),
+      ...(typeof input.lastEscalationEventId === 'string'
+        ? { lastEscalationEventId: sanitizeString(input.lastEscalationEventId, 128) }
         : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -979,21 +1065,54 @@ export async function updateConversation(
     followupStatus: string;
     optedOut: boolean;
     replyChannelId: string;
+    ownershipMode: OwnershipMode;
+    assignedSupportUserId: string;
+    assignedSupportName: string;
+    handoffStatus: string;
+    lastMessageAt: string;
+    lastEscalationAt: string;
+    escalationCount: number;
+    currentHandoffCycleId: string;
+    escalationEmailStatus: EscalationEmailStatus;
+    escalationEmailError: string;
+    lastEscalationEventId: string;
   }>,
 ): Promise<void> {
   const path = `conversations/${conversationId}`;
   try {
-    const clean = { ...updates };
-    if (clean.messages) {
-      clean.messages = clean.messages.slice(-40).map((m) => ({
-        id: sanitizeString(m.id, 64),
-        role: m.role,
-        text: sanitizeString(m.text, 4000),
-        timestamp: sanitizeString(m.timestamp, 40),
-      }));
+    const clean: Record<string, unknown> = { ...updates };
+    if (updates.messages) {
+      clean.messages = updates.messages.slice(-40).map(serializeChatMessage);
     }
-    if (clean.bookingConfirmed === true && !clean.calendarEventId?.trim()) {
+    if (updates.bookingConfirmed === true && !updates.calendarEventId?.trim()) {
       clean.bookingConfirmed = false;
+    }
+    if (typeof updates.assignedSupportUserId === 'string') {
+      clean.assignedSupportUserId = sanitizeString(updates.assignedSupportUserId, 128);
+    }
+    if (typeof updates.assignedSupportName === 'string') {
+      clean.assignedSupportName = sanitizeString(updates.assignedSupportName, 120);
+    }
+    if (typeof updates.handoffStatus === 'string') {
+      clean.handoffStatus = sanitizeString(updates.handoffStatus, 80);
+    }
+    if (typeof updates.lastMessageAt === 'string') {
+      clean.lastMessageAt = sanitizeString(updates.lastMessageAt, 40);
+    }
+    if (typeof updates.lastEscalationAt === 'string') {
+      clean.lastEscalationAt = sanitizeString(updates.lastEscalationAt, 40);
+    }
+    if (typeof updates.escalationCount === 'number') {
+      clean.escalationCount = Math.max(0, Math.min(1000, Math.trunc(updates.escalationCount)));
+    }
+    if (typeof updates.currentHandoffCycleId === 'string') {
+      clean.currentHandoffCycleId = sanitizeString(updates.currentHandoffCycleId, 128);
+    }
+    if (typeof updates.escalationEmailError === 'string') {
+      clean.escalationEmailError = sanitizeString(updates.escalationEmailError, 500);
+    }
+    if (typeof updates.lastEscalationEventId === 'string') {
+      clean.lastEscalationEventId = sanitizeString(updates.lastEscalationEventId, 128);
     }
     await updateDoc(doc(getActiveDb(), 'conversations', conversationId), {
       ...clean,
@@ -1004,10 +1123,145 @@ export async function updateConversation(
   }
 }
 
+// ---------- Structured Conversation Messages Subcollection ----------
+export async function appendConversationMessage(input: {
+  messageId?: string;
+  conversationId: string;
+  sessionId: string;
+  senderType: SenderType;
+  senderId: string;
+  senderName: string;
+  message: string;
+  replyChannelId?: string;
+  handoffCycleId?: string;
+  handoffSignal?: 'none' | 'ESCALATE_TO_HUMAN';
+}): Promise<string> {
+  const messageId = sanitizeString(input.messageId || generateId('msg'), 128);
+  const convId = sanitizeString(input.conversationId, 128);
+  const path = `conversations/${convId}/messages/${messageId}`;
+  try {
+    await setDoc(doc(getActiveDb(), 'conversations', convId, 'messages', messageId), {
+      messageId,
+      conversationId: convId,
+      sessionId: sanitizeString(input.sessionId, 128),
+      senderType: input.senderType,
+      senderId: sanitizeString(input.senderId, 128),
+      senderName: sanitizeString(input.senderName, 120),
+      message: sanitizeString(input.message, 4000),
+      ...(input.replyChannelId
+        ? { replyChannelId: sanitizeString(input.replyChannelId, 128) }
+        : {}),
+      ...(input.handoffCycleId
+        ? { handoffCycleId: sanitizeString(input.handoffCycleId, 128) }
+        : {}),
+      ...(input.handoffSignal ? { handoffSignal: input.handoffSignal } : {}),
+      createdAt: serverTimestamp(),
+    });
+    return messageId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeToConversationMessages(
+  conversationId: string,
+  onMessages: (messages: ConversationMessageRecord[]) => void,
+): () => void {
+  if (!conversationId) return () => {};
+  const q = query(
+    collection(getActiveDb(), 'conversations', conversationId, 'messages'),
+    orderBy('createdAt', 'asc'),
+    limit(100),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onMessages(snap.docs.map((d) => d.data() as ConversationMessageRecord));
+    },
+    (err) => {
+      console.warn('Conversation messages subscription unavailable:', err.code || err.message);
+    },
+  );
+}
+
+// ---------- Escalation Events Collection ----------
+export async function recordEscalationEvent(input: {
+  eventId?: string;
+  conversationId: string;
+  sessionId: string;
+  handoffCycleId: string;
+  replyChannelId?: string;
+  recipients: string[];
+  escalationCount?: number;
+  emailStatus: EscalationEmailStatus;
+  reason: string;
+  sentAt?: string;
+  error?: string;
+}): Promise<string> {
+  const eventId = sanitizeString(input.eventId || generateId('esc'), 128);
+  const path = `escalationEvents/${eventId}`;
+  const { emails } = normalizeEscalationEmails({ escalationEmails: input.recipients });
+  try {
+    await setDoc(doc(getActiveDb(), 'escalationEvents', eventId), {
+      eventId,
+      conversationId: sanitizeString(input.conversationId, 128),
+      sessionId: sanitizeString(input.sessionId, 128),
+      handoffCycleId: sanitizeString(input.handoffCycleId, 128),
+      ...(input.replyChannelId
+        ? { replyChannelId: sanitizeString(input.replyChannelId, 128) }
+        : {}),
+      recipients: emails.slice(0, 20),
+      recipientCount: emails.length,
+      ...(typeof input.escalationCount === 'number'
+        ? { escalationCount: Math.max(0, Math.min(1000, Math.trunc(input.escalationCount))) }
+        : {}),
+      emailStatus: input.emailStatus,
+      reason: sanitizeString(input.reason || 'Human support requested', 500),
+      ...(input.sentAt ? { sentAt: sanitizeString(input.sentAt, 40) } : {}),
+      ...(input.error ? { error: sanitizeString(input.error, 500) } : {}),
+      createdAt: serverTimestamp(),
+    });
+    return eventId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeToEscalationEvents(
+  onEvents: (events: EscalationEventRecord[]) => void,
+): () => void {
+  const q = query(
+    collection(getActiveDb(), 'escalationEvents'),
+    orderBy('createdAt', 'desc'),
+    limit(50),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onEvents(snap.docs.map((d) => d.data() as EscalationEventRecord));
+    },
+    (err) => {
+      console.warn('Escalation events subscription unavailable:', err.code || err.message);
+    },
+  );
+}
+
 // ---------- Live Staff Reply Channel (Non-PII Real-Time Sync) ----------
+export interface LiveHandoffMetadata {
+  ownershipMode?: OwnershipMode;
+  handoffStatus?: string;
+  conversationId?: string;
+  sessionId?: string;
+  handoffCycleId?: string;
+  escalationCount?: number;
+  escalationEmailStatus?: EscalationEmailStatus;
+  assignedSupportName?: string;
+}
+
 export async function publishStaffLiveReply(
   channelId: string,
   allStaffMessages: LiveReplyMessage[],
+  metadata?: LiveHandoffMetadata,
 ): Promise<void> {
   const cleanChannelId = sanitizeString(channelId, 128);
   if (!cleanChannelId || cleanChannelId.length < 32) {
@@ -1024,6 +1278,26 @@ export async function publishStaffLiveReply(
         timestamp: sanitizeString(m.timestamp, 40),
         ...(m.senderName ? { senderName: sanitizeString(m.senderName, 80) } : {}),
       })),
+      ...(metadata?.ownershipMode ? { ownershipMode: metadata.ownershipMode } : {}),
+      ...(metadata?.handoffStatus
+        ? { handoffStatus: sanitizeString(metadata.handoffStatus, 80) }
+        : {}),
+      ...(metadata?.conversationId
+        ? { conversationId: sanitizeString(metadata.conversationId, 128) }
+        : {}),
+      ...(metadata?.sessionId ? { sessionId: sanitizeString(metadata.sessionId, 128) } : {}),
+      ...(typeof metadata?.handoffCycleId === 'string'
+        ? { handoffCycleId: sanitizeString(metadata.handoffCycleId, 128) }
+        : {}),
+      ...(typeof metadata?.escalationCount === 'number'
+        ? { escalationCount: Math.max(0, Math.min(1000, Math.trunc(metadata.escalationCount))) }
+        : {}),
+      ...(metadata?.escalationEmailStatus
+        ? { escalationEmailStatus: metadata.escalationEmailStatus }
+        : {}),
+      ...(metadata?.assignedSupportName
+        ? { assignedSupportName: sanitizeString(metadata.assignedSupportName, 120) }
+        : {}),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -1034,6 +1308,7 @@ export async function publishStaffLiveReply(
 export function subscribeToLiveStaffReplies(
   channelId: string,
   onReplies: (messages: LiveReplyMessage[]) => void,
+  onState?: (state: LiveHandoffMetadata) => void,
 ): () => void {
   if (!channelId || channelId.length < 32) {
     return () => {};
@@ -1050,6 +1325,18 @@ export function subscribeToLiveStaffReplies(
             (m) => m && m.role === 'staff' && typeof m.text === 'string' && m.text.trim().length > 0,
           ),
         );
+      }
+      if (onState) {
+        onState({
+          ownershipMode: data.ownershipMode,
+          handoffStatus: data.handoffStatus,
+          conversationId: data.conversationId,
+          sessionId: data.sessionId,
+          handoffCycleId: data.handoffCycleId,
+          escalationCount: data.escalationCount,
+          escalationEmailStatus: data.escalationEmailStatus,
+          assignedSupportName: data.assignedSupportName,
+        });
       }
     },
     (err) => {

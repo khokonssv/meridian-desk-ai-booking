@@ -81,6 +81,7 @@ export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
 export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
   n8nMode: 'production',
   escalationEmail: '',
+  escalationEmails: [],
   hubspotStatusNote:
     'Contacts are synced to HubSpot automatically when the n8n lead-intake workflow executes successfully.',
   emailAlerts: true,

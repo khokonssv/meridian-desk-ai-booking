@@ -43,11 +43,14 @@ import {
   loadBusinessSettings,
   loadPublicSettings,
   subscribeAppointments,
+  subscribeConversations,
   subscribeDoctorAppointments,
   subscribeDoctorMessages,
   subscribeDoctorMessagesForDoctor,
   subscribeDoctorSlots,
 } from './lib/dataService';
+import { syncEscalationRecipientsToServer } from './lib/api';
+import { normalizeEscalationEmails } from './lib/escalationRecipients';
 import {
   auth,
   clearCachedAccessToken,
@@ -398,6 +401,19 @@ function AppShell() {
       if (profile.role === 'admin') {
         const members = await listTeamMembers().catch(() => [profile]);
         setTeamMembers(members);
+        // Seed backend escalation recipients cache for public customer chat handoffs
+        const { emails } = normalizeEscalationEmails(biz);
+        if (auth.currentUser && emails.length > 0) {
+          void auth.currentUser
+            .getIdToken()
+            .then((token) =>
+              syncEscalationRecipientsToServer(
+                { escalationEmail: emails[0] || '', escalationEmails: emails },
+                token,
+              ),
+            )
+            .catch(() => {});
+        }
       } else {
         setTeamMembers([profile]);
       }
@@ -560,7 +576,7 @@ function AppShell() {
     ) {
       return;
     }
-    const unsub = subscribeAppointments(
+    const unsubAppts = subscribeAppointments(
       (rows) => {
         setAppointments(rows);
       },
@@ -568,7 +584,18 @@ function AppShell() {
         console.warn('Appointments live sync error:', err.message);
       },
     );
-    return unsub;
+    const unsubConvs = subscribeConversations(
+      (rows) => {
+        setConversations(rows);
+      },
+      (err) => {
+        console.warn('Conversations live sync warning:', err instanceof Error ? err.message : String(err));
+      },
+    );
+    return () => {
+      unsubAppts();
+      unsubConvs();
+    };
   }, [authReady, staffUserUid, emailVerified, route, staffUserRole]);
 
   // Real-time Staff <-> Doctor messages listener (Doctor Portal)
@@ -1539,6 +1566,15 @@ function AppShell() {
               publicSettings={publicSettings}
               geminiConfigured={Boolean(integrationStatus?.geminiConfigured)}
               n8nAiChatConfigured={Boolean(integrationStatus?.n8nAiChatWebhookConfigured)}
+              currentStaffUser={
+                userProfile
+                  ? {
+                      uid: userProfile.uid,
+                      name: userProfile.name,
+                      email: userProfile.email,
+                    }
+                  : null
+              }
               onRefresh={refreshAllData}
               onToast={pushToast}
             />

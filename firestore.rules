@@ -181,7 +181,11 @@ service cloud.firestore {
           'sessionId', 'customerPhone', 'service', 'preferredDate', 'preferredTime',
           'timezone', 'leadQualified', 'appointmentRequested', 'bookingConfirmed',
           'appointmentStatus', 'calendarEventId', 'calendarEventUrl', 'nextAction',
-          'followupConsent', 'followupStatus', 'optedOut', 'replyChannelId'
+          'followupConsent', 'followupStatus', 'optedOut', 'replyChannelId',
+          'ownershipMode', 'assignedSupportUserId', 'assignedSupportName',
+          'handoffStatus', 'lastMessageAt', 'lastEscalationAt', 'escalationCount',
+          'currentHandoffCycleId', 'escalationEmailStatus', 'escalationEmailError',
+          'lastEscalationEventId'
         ])
         && isValidId(data.conversationId)
         && data.leadId is string && data.leadId.size() <= 128
@@ -212,14 +216,78 @@ service cloud.firestore {
         && (!('followupStatus' in data) || (data.followupStatus is string && data.followupStatus.size() <= 60))
         && (!('optedOut' in data) || data.optedOut is bool)
         && (!('replyChannelId' in data) || (data.replyChannelId is string && data.replyChannelId.size() <= 128))
+        && (!('ownershipMode' in data) || data.ownershipMode in ['AI', 'HUMAN'])
+        && (!('assignedSupportUserId' in data) || (data.assignedSupportUserId is string && data.assignedSupportUserId.size() <= 128))
+        && (!('assignedSupportName' in data) || (data.assignedSupportName is string && data.assignedSupportName.size() <= 120))
+        && (!('handoffStatus' in data) || (data.handoffStatus is string && data.handoffStatus.size() <= 80))
+        && (!('lastMessageAt' in data) || (data.lastMessageAt is string && data.lastMessageAt.size() <= 40))
+        && (!('lastEscalationAt' in data) || (data.lastEscalationAt is string && data.lastEscalationAt.size() <= 40))
+        && (!('escalationCount' in data) || (data.escalationCount is int && data.escalationCount >= 0 && data.escalationCount <= 1000))
+        && (!('currentHandoffCycleId' in data) || (data.currentHandoffCycleId is string && data.currentHandoffCycleId.size() <= 128))
+        && (!('escalationEmailStatus' in data) || data.escalationEmailStatus in ['none', 'pending', 'sent', 'failed', 'unconfigured', 'no_recipients'])
+        && (!('escalationEmailError' in data) || (data.escalationEmailError is string && data.escalationEmailError.size() <= 500))
+        && (!('lastEscalationEventId' in data) || (data.lastEscalationEventId is string && data.lastEscalationEventId.size() <= 128))
         && (!('bookingConfirmed' in data) || !data.bookingConfirmed || ('calendarEventId' in data && data.calendarEventId.size() > 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
+    function isValidConversationMessage(data) {
+      return data.keys().hasAll([
+          'messageId', 'conversationId', 'sessionId', 'senderType',
+          'senderId', 'senderName', 'message', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'messageId', 'conversationId', 'sessionId', 'senderType',
+          'senderId', 'senderName', 'message', 'replyChannelId',
+          'handoffCycleId', 'handoffSignal', 'createdAt'
+        ])
+        && isValidId(data.messageId)
+        && isValidId(data.conversationId)
+        && data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128
+        && data.senderType in ['CUSTOMER', 'AI', 'HUMAN']
+        && data.senderId is string && data.senderId.size() <= 128
+        && data.senderName is string && data.senderName.size() <= 120
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 4000
+        && (!('replyChannelId' in data) || (data.replyChannelId is string && data.replyChannelId.size() <= 128))
+        && (!('handoffCycleId' in data) || (data.handoffCycleId is string && data.handoffCycleId.size() <= 128))
+        && (!('handoffSignal' in data) || data.handoffSignal in ['none', 'ESCALATE_TO_HUMAN'])
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEscalationEvent(data) {
+      return data.keys().hasAll([
+          'eventId', 'conversationId', 'sessionId', 'handoffCycleId',
+          'recipients', 'emailStatus', 'reason', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'eventId', 'conversationId', 'sessionId', 'handoffCycleId',
+          'replyChannelId', 'recipients', 'recipientCount', 'escalationCount',
+          'emailStatus', 'reason', 'sentAt', 'error', 'createdAt'
+        ])
+        && isValidId(data.eventId)
+        && isValidId(data.conversationId)
+        && data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128
+        && data.handoffCycleId is string && data.handoffCycleId.size() >= 1 && data.handoffCycleId.size() <= 128
+        && (!('replyChannelId' in data) || (data.replyChannelId is string && data.replyChannelId.size() <= 128))
+        && data.recipients is list && data.recipients.size() <= 20
+        && (data.recipients.size() == 0 || isValidEmail(data.recipients[0]))
+        && (!('recipientCount' in data) || (data.recipientCount is int && data.recipientCount >= 0 && data.recipientCount <= 20))
+        && (!('escalationCount' in data) || (data.escalationCount is int && data.escalationCount >= 0 && data.escalationCount <= 1000))
+        && data.emailStatus in ['none', 'pending', 'sent', 'failed', 'unconfigured', 'no_recipients']
+        && data.reason is string && data.reason.size() <= 500
+        && (!('sentAt' in data) || (data.sentAt is string && data.sentAt.size() <= 40))
+        && (!('error' in data) || (data.error is string && data.error.size() <= 500))
+        && data.createdAt is timestamp;
+    }
+
     function isValidLiveReply(data) {
       return data.keys().hasAll(['channelId', 'messages', 'updatedAt'])
-        && data.keys().hasOnly(['channelId', 'messages', 'updatedAt'])
+        && data.keys().hasOnly([
+          'channelId', 'messages', 'ownershipMode', 'handoffStatus',
+          'conversationId', 'sessionId', 'handoffCycleId', 'escalationCount',
+          'escalationEmailStatus', 'assignedSupportName', 'updatedAt'
+        ])
         && isValidId(data.channelId)
         && data.channelId.size() >= 32
         && data.messages is list && data.messages.size() <= 40
@@ -228,6 +296,14 @@ service cloud.firestore {
           data.messages[0].text is string &&
           data.messages[0].text.size() <= 4000
         ))
+        && (!('ownershipMode' in data) || data.ownershipMode in ['AI', 'HUMAN'])
+        && (!('handoffStatus' in data) || (data.handoffStatus is string && data.handoffStatus.size() <= 80))
+        && (!('conversationId' in data) || (data.conversationId is string && data.conversationId.size() <= 128))
+        && (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() <= 128))
+        && (!('handoffCycleId' in data) || (data.handoffCycleId is string && data.handoffCycleId.size() <= 128))
+        && (!('escalationCount' in data) || (data.escalationCount is int && data.escalationCount >= 0 && data.escalationCount <= 1000))
+        && (!('escalationEmailStatus' in data) || data.escalationEmailStatus in ['none', 'pending', 'sent', 'failed', 'unconfigured', 'no_recipients'])
+        && (!('assignedSupportName' in data) || (data.assignedSupportName is string && data.assignedSupportName.size() <= 120))
         && data.updatedAt is timestamp;
     }
 
@@ -314,12 +390,17 @@ service cloud.firestore {
           'followUpSequenceEnabled', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'n8nMode', 'escalationEmail', 'hubspotStatusNote',
+          'n8nMode', 'escalationEmail', 'escalationEmails', 'hubspotStatusNote',
           'emailAlerts', 'escalationAlerts', 'dailyDigest',
           'followUpSequenceEnabled', 'updatedAt'
         ])
         && data.n8nMode in ['test', 'production']
         && data.escalationEmail is string && data.escalationEmail.size() <= 200
+        && (!('escalationEmails' in data) || (
+          data.escalationEmails is list
+          && data.escalationEmails.size() <= 20
+          && (data.escalationEmails.size() == 0 || isValidEmail(data.escalationEmails[0]))
+        ))
         && data.hubspotStatusNote is string && data.hubspotStatusNote.size() <= 500
         && data.emailAlerts is bool
         && data.escalationAlerts is bool
@@ -597,11 +678,74 @@ service cloud.firestore {
             'preferredDate', 'preferredTime', 'timezone', 'leadQualified',
             'appointmentRequested', 'bookingConfirmed', 'appointmentStatus',
             'calendarEventId', 'calendarEventUrl', 'nextAction',
-            'followupConsent', 'followupStatus', 'optedOut', 'replyChannelId'
+            'followupConsent', 'followupStatus', 'optedOut', 'replyChannelId',
+            'ownershipMode', 'assignedSupportUserId', 'assignedSupportName',
+            'handoffStatus', 'lastMessageAt', 'lastEscalationAt', 'escalationCount',
+            'currentHandoffCycleId', 'escalationEmailStatus', 'escalationEmailError',
+            'lastEscalationEventId'
           ])
         );
 
       allow delete: if isValidId(conversationId) && isAdmin();
+
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) && isValidId(messageId) && isStaff();
+        allow list: if isValidId(conversationId) && isStaff();
+
+        allow create: if isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidConversationMessage(incoming())
+          && incoming().messageId == messageId
+          && incoming().conversationId == conversationId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && (
+            isStaff() || (
+              incoming().senderType == 'CUSTOMER' &&
+              'replyChannelId' in incoming() &&
+              incoming().replyChannelId.size() >= 32 &&
+              'replyChannelId' in get(/databases/$(database)/documents/conversations/$(conversationId)).data &&
+              get(/databases/$(database)/documents/conversations/$(conversationId)).data.replyChannelId == incoming().replyChannelId
+            )
+          );
+
+        allow update: if false;
+        allow delete: if isValidId(conversationId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
+    // ---------- Escalation Events Collection ----------
+
+    match /escalationEvents/{eventId} {
+      allow get: if isValidId(eventId) && isStaff();
+      allow list: if isStaff();
+
+      allow create: if isValidId(eventId)
+        && isValidEscalationEvent(incoming())
+        && incoming().eventId == eventId
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/conversations/$(incoming().conversationId))
+        && (
+          isStaff() || (
+            'replyChannelId' in incoming() &&
+            incoming().replyChannelId.size() >= 32 &&
+            'replyChannelId' in get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data &&
+            get(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.replyChannelId == incoming().replyChannelId
+          )
+        );
+
+      allow update: if isStaff()
+        && isValidId(eventId)
+        && isValidEscalationEvent(incoming())
+        && incoming().eventId == existing().eventId
+        && incoming().conversationId == existing().conversationId
+        && incoming().handoffCycleId == existing().handoffCycleId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'emailStatus', 'sentAt', 'error', 'recipients', 'recipientCount'
+        ]);
+
+      allow delete: if isValidId(eventId) && isAdmin();
     }
 
     // ---------- Followups Collection ----------

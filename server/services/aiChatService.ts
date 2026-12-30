@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
 import { postJsonWebhook } from './webhookClient.ts';
+import {
+  checkAuthoritativeOwnership,
+  detectHumanHandoffRequest,
+  initiateHumanHandoff,
+} from './handoffService.ts';
 
 export const DEFAULT_AI_CHAT_WEBHOOK_URL =
   'https://parvj.sg-node8n.serverdoor.com/webhook/ai-appointment-assistant';
@@ -49,6 +54,9 @@ export const aiChatSchema = z
   .object({
     // Preferred published n8n AI Agent payload
     sessionId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/).optional(),
+    conversationId: z.string().trim().max(128).regex(/^[a-zA-Z0-9_-]*$/).optional().default(''),
+    replyChannelId: z.string().trim().max(128).regex(/^[a-zA-Z0-9_-]*$/).optional().default(''),
+    ownershipMode: z.enum(['AI', 'HUMAN']).optional(),
     leadId: z.string().trim().max(128).regex(/^[a-zA-Z0-9_-]*$/).default(''),
     message: z.string().trim().min(1).max(2000).optional(),
     customer: customerSchema.optional(),
@@ -529,8 +537,167 @@ export async function runAiChat(parsed: z.infer<typeof aiChatSchema>) {
     };
   }
 
+  const clinicName =
+    parsed.businessContext?.businessName ||
+    parsed.knowledgeBase?.businessName ||
+    'Meridian Desk';
+
+  // Authoritative backend ownership gate: NEVER invoke AI while conversation is HUMAN-owned.
+  const ownership = await checkAuthoritativeOwnership({
+    sessionId,
+    replyChannelId: parsed.replyChannelId || '',
+    clientReportedMode: parsed.ownershipMode,
+  });
+
+  if (ownership.ownershipMode === 'HUMAN') {
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        success: true,
+        provider: 'human-handoff',
+        sessionId,
+        leadId: parsed.leadId || '',
+        reply: '',
+        intent: 'human_support',
+        leadQualified: false,
+        appointmentRequested: false,
+        bookingConfirmed: false,
+        appointmentStatus: 'none',
+        calendarEventId: '',
+        calendarEventUrl: '',
+        customer: {
+          fullName: parsed.customer?.fullName || '',
+          email: parsed.customer?.email || '',
+          phone: parsed.customer?.phone || '',
+          service: parsed.customer?.service || '',
+          preferredDate: parsed.customer?.preferredDate || '',
+          preferredTime: parsed.customer?.preferredTime || '',
+          timezone: parsed.timezone || parsed.knowledgeBase?.defaultTimezone || 'America/New_York',
+        },
+        nextAction: 'waiting_for_human_support',
+        readyToBook: false,
+        shouldEscalate: true,
+        escalatedReason: 'Conversation is currently handled by human support.',
+        suggestedFollowUp: '',
+        ownershipMode: 'HUMAN',
+        aiSuppressed: true,
+        handoffTriggered: false,
+        handoffCycleId: ownership.handoffCycleId,
+        escalationCount: ownership.escalationCount,
+        handoffStatus: ownership.handoffStatus || 'Waiting for human support',
+      },
+    };
+  }
+
+  // Explicit customer request for human support -> transition immediately without calling AI.
+  if (detectHumanHandoffRequest(latestMessage)) {
+    const handoff = await initiateHumanHandoff({
+      sessionId,
+      conversationId: parsed.conversationId || sessionId,
+      replyChannelId: parsed.replyChannelId || '',
+      clinicName,
+      customerName: parsed.customer?.fullName || 'Website Visitor',
+      customerEmail: parsed.customer?.email || '',
+      customerPhone: parsed.customer?.phone || '',
+      latestMessage,
+      conversationHistory: [...history, { role: 'customer', text: latestMessage }],
+      reason: 'Customer requested human support.',
+    });
+
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        success: true,
+        provider: 'human-handoff',
+        sessionId,
+        leadId: parsed.leadId || '',
+        reply: handoff.reply,
+        intent: 'human_support_request',
+        leadQualified: false,
+        appointmentRequested: false,
+        bookingConfirmed: false,
+        appointmentStatus: 'none',
+        calendarEventId: '',
+        calendarEventUrl: '',
+        customer: {
+          fullName: parsed.customer?.fullName || '',
+          email: parsed.customer?.email || '',
+          phone: parsed.customer?.phone || '',
+          service: parsed.customer?.service || '',
+          preferredDate: parsed.customer?.preferredDate || '',
+          preferredTime: parsed.customer?.preferredTime || '',
+          timezone: parsed.timezone || parsed.knowledgeBase?.defaultTimezone || 'America/New_York',
+        },
+        nextAction: 'escalate_to_human',
+        readyToBook: false,
+        shouldEscalate: true,
+        escalatedReason: 'Customer requested human support.',
+        suggestedFollowUp: '',
+        ownershipMode: 'HUMAN',
+        aiSuppressed: false,
+        handoffTriggered: handoff.handoffTriggered,
+        handoffCycleId: handoff.handoffCycleId,
+        escalationCount: handoff.escalationCount,
+        handoffStatus: 'Waiting for human support',
+        escalationEmail: handoff.emailDispatch,
+      },
+    };
+  }
+
   if (parsed.provider === 'gemini-server') {
-    return runBuiltinGeminiChat(parsed, sessionId, latestMessage, history);
+    const geminiOut = await runBuiltinGeminiChat(parsed, sessionId, latestMessage, history);
+    if (geminiOut.statusCode === 200 && geminiOut.body && 'shouldEscalate' in geminiOut.body) {
+      const postOwnership = await checkAuthoritativeOwnership({
+        sessionId,
+        replyChannelId: parsed.replyChannelId || '',
+      });
+      if (postOwnership.ownershipMode === 'HUMAN') {
+        return {
+          statusCode: 200,
+          body: {
+            ...geminiOut.body,
+            reply: '',
+            ownershipMode: 'HUMAN',
+            aiSuppressed: true,
+            handoffTriggered: false,
+            handoffCycleId: postOwnership.handoffCycleId,
+            escalationCount: postOwnership.escalationCount,
+            handoffStatus: postOwnership.handoffStatus || 'Waiting for human support',
+          },
+        };
+      }
+      if (geminiOut.body.shouldEscalate) {
+        const handoff = await initiateHumanHandoff({
+          sessionId,
+          conversationId: parsed.conversationId || sessionId,
+          replyChannelId: parsed.replyChannelId || '',
+          clinicName,
+          customerName: parsed.customer?.fullName || 'Website Visitor',
+          customerEmail: parsed.customer?.email || '',
+          customerPhone: parsed.customer?.phone || '',
+          latestMessage,
+          conversationHistory: [...history, { role: 'customer', text: latestMessage }],
+          reason: String(geminiOut.body.escalatedReason || 'AI escalated conversation to human support.'),
+        });
+        return {
+          statusCode: 200,
+          body: {
+            ...geminiOut.body,
+            reply: handoff.reply || geminiOut.body.reply,
+            ownershipMode: 'HUMAN',
+            aiSuppressed: false,
+            handoffTriggered: handoff.handoffTriggered,
+            handoffCycleId: handoff.handoffCycleId,
+            escalationCount: handoff.escalationCount,
+            handoffStatus: 'Waiting for human support',
+            escalationEmail: handoff.emailDispatch,
+          },
+        };
+      }
+    }
+    return geminiOut;
   }
 
   const n8nAgentUrl = getAiChatWebhookUrl();
@@ -639,9 +806,66 @@ export async function runAiChat(parsed: z.infer<typeof aiChatSchema>) {
       };
     }
 
+    // Race guard: if a staff/customer handoff switched ownership to HUMAN while AI was running,
+    // discard the stale AI reply so it never interrupts a human-owned conversation.
+    const postOwnership = await checkAuthoritativeOwnership({
+      sessionId,
+      replyChannelId: parsed.replyChannelId || '',
+    });
+    if (postOwnership.ownershipMode === 'HUMAN') {
+      return {
+        statusCode: 200,
+        body: {
+          ...normalized,
+          reply: '',
+          ownershipMode: 'HUMAN',
+          aiSuppressed: true,
+          handoffTriggered: false,
+          handoffCycleId: postOwnership.handoffCycleId,
+          escalationCount: postOwnership.escalationCount,
+          handoffStatus: postOwnership.handoffStatus || 'Waiting for human support',
+        },
+      };
+    }
+
+    if (normalized.shouldEscalate) {
+      const handoff = await initiateHumanHandoff({
+        sessionId,
+        conversationId: parsed.conversationId || sessionId,
+        replyChannelId: parsed.replyChannelId || '',
+        clinicName,
+        customerName: normalized.customer.fullName || parsed.customer?.fullName || 'Website Visitor',
+        customerEmail: normalized.customer.email || parsed.customer?.email || '',
+        customerPhone: normalized.customer.phone || parsed.customer?.phone || '',
+        latestMessage,
+        conversationHistory: [...history, { role: 'customer', text: latestMessage }],
+        reason: normalized.escalatedReason || 'AI escalated conversation to human support.',
+      });
+
+      return {
+        statusCode: 200,
+        body: {
+          ...normalized,
+          reply: handoff.reply || normalized.reply,
+          ownershipMode: 'HUMAN',
+          aiSuppressed: false,
+          handoffTriggered: handoff.handoffTriggered,
+          handoffCycleId: handoff.handoffCycleId,
+          escalationCount: handoff.escalationCount,
+          handoffStatus: 'Waiting for human support',
+          escalationEmail: handoff.emailDispatch,
+        },
+      };
+    }
+
     return {
       statusCode: 200,
-      body: normalized,
+      body: {
+        ...normalized,
+        ownershipMode: 'AI',
+        aiSuppressed: false,
+        handoffTriggered: false,
+      },
     };
   } finally {
     inFlightRequests.delete(inFlightKey);

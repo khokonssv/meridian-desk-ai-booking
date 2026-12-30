@@ -171,11 +171,54 @@ export interface DoctorMessageRecord {
   updatedAt?: unknown;
 }
 
+export type OwnershipMode = 'AI' | 'HUMAN';
+export type SenderType = 'CUSTOMER' | 'AI' | 'HUMAN';
+export type EscalationEmailStatus =
+  | 'none'
+  | 'pending'
+  | 'sent'
+  | 'failed'
+  | 'unconfigured'
+  | 'no_recipients';
+
 export interface ChatMessage {
   id: string;
   role: 'customer' | 'assistant' | 'staff';
   text: string;
   timestamp: string;
+  senderType?: SenderType;
+  senderId?: string;
+  senderName?: string;
+}
+
+export interface ConversationMessageRecord {
+  messageId: string;
+  conversationId: string;
+  sessionId: string;
+  senderType: SenderType;
+  senderId: string;
+  senderName: string;
+  message: string;
+  replyChannelId?: string;
+  handoffCycleId?: string;
+  handoffSignal?: 'none' | 'ESCALATE_TO_HUMAN';
+  createdAt?: unknown;
+}
+
+export interface EscalationEventRecord {
+  eventId: string;
+  conversationId: string;
+  sessionId: string;
+  handoffCycleId: string;
+  replyChannelId?: string;
+  recipients: string[];
+  recipientCount?: number;
+  escalationCount?: number;
+  emailStatus: EscalationEmailStatus;
+  reason: string;
+  sentAt?: string;
+  error?: string;
+  createdAt?: unknown;
 }
 
 export interface ConversationRecord {
@@ -207,6 +250,17 @@ export interface ConversationRecord {
   followupStatus?: string;
   optedOut?: boolean;
   replyChannelId?: string;
+  ownershipMode?: OwnershipMode;
+  assignedSupportUserId?: string;
+  assignedSupportName?: string;
+  handoffStatus?: string;
+  lastMessageAt?: string;
+  lastEscalationAt?: string;
+  escalationCount?: number;
+  currentHandoffCycleId?: string;
+  escalationEmailStatus?: EscalationEmailStatus;
+  escalationEmailError?: string;
+  lastEscalationEventId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -222,6 +276,14 @@ export interface LiveReplyMessage {
 export interface LiveReplyRecord {
   channelId: string;
   messages: LiveReplyMessage[];
+  ownershipMode?: OwnershipMode;
+  handoffStatus?: string;
+  conversationId?: string;
+  sessionId?: string;
+  handoffCycleId?: string;
+  escalationCount?: number;
+  escalationEmailStatus?: EscalationEmailStatus;
+  assignedSupportName?: string;
   updatedAt?: unknown;
 }
 
@@ -293,6 +355,7 @@ export interface PublicSettings {
 export interface BusinessSettings {
   n8nMode: WebhookMode;
   escalationEmail: string;
+  escalationEmails?: string[];
   hubspotStatusNote: string;
   emailAlerts: boolean;
   escalationAlerts: boolean;
@@ -305,6 +368,8 @@ export interface IntegrationStatus {
   geminiConfigured: boolean;
   n8nAiChatWebhookConfigured: boolean;
   n8nAiChatWebhookUrl: string;
+  n8nEscalationEmailConfigured?: boolean;
+  n8nEscalationEmailUrl?: string;
   n8nLeadIntakeConfigured: boolean;
   n8nProductionUrl: string;
   n8nTestUrl: string;

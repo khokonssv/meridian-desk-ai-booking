@@ -399,6 +399,49 @@
           "type": "string",
           "maxLength": 128
         },
+        "ownershipMode": {
+          "type": "string",
+          "enum": ["AI", "HUMAN"]
+        },
+        "assignedSupportUserId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "assignedSupportName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "handoffStatus": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "lastMessageAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "lastEscalationAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "escalationCount": {
+          "type": "integer"
+        },
+        "currentHandoffCycleId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "escalationEmailStatus": {
+          "type": "string",
+          "enum": ["none", "pending", "sent", "failed", "unconfigured", "no_recipients"]
+        },
+        "escalationEmailError": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "lastEscalationEventId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -635,6 +678,10 @@
         "escalationEmail": {
           "type": "string",
           "maxLength": 200
+        },
+        "escalationEmails": {
+          "type": "array",
+          "description": "Deduplicated list of up to 20 human escalation notification email recipients."
         },
         "hubspotStatusNote": {
           "type": "string",
@@ -906,6 +953,46 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ConversationMessage": {
+      "title": "ConversationMessage",
+      "description": "Immutable structured message record belonging to a conversation thread.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "senderType": { "type": "string", "enum": ["CUSTOMER", "AI", "HUMAN"] },
+        "senderId": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "replyChannelId": { "type": "string", "maxLength": 128 },
+        "handoffCycleId": { "type": "string", "maxLength": 128 },
+        "handoffSignal": { "type": "string", "enum": ["none", "ESCALATE_TO_HUMAN"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "conversationId", "sessionId", "senderType", "senderId", "senderName", "message", "createdAt"]
+    },
+    "EscalationEvent": {
+      "title": "EscalationEvent",
+      "description": "Audit record for each human support handoff cycle and email delivery status.",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "handoffCycleId": { "type": "string", "maxLength": 128 },
+        "replyChannelId": { "type": "string", "maxLength": 128 },
+        "recipients": { "type": "array", "description": "Up to 20 email recipients targeted for this escalation." },
+        "recipientCount": { "type": "integer" },
+        "escalationCount": { "type": "integer" },
+        "emailStatus": { "type": "string", "enum": ["none", "pending", "sent", "failed", "unconfigured", "no_recipients"] },
+        "reason": { "type": "string", "maxLength": 500 },
+        "sentAt": { "type": "string", "maxLength": 40 },
+        "error": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventId", "conversationId", "sessionId", "handoffCycleId", "recipients", "emailStatus", "reason", "createdAt"]
     }
   },
   "firestore": {
@@ -924,6 +1011,14 @@
     "/conversations/{conversationId}": {
       "schema": { "$ref": "#/entities/Conversation" },
       "description": "AI customer assistant conversations and qualification signals."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ConversationMessage" },
+      "description": "Append-only structured messages (CUSTOMER, AI, HUMAN) for a conversation thread."
+    },
+    "/escalationEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/EscalationEvent" },
+      "description": "Human support escalation event records and notification delivery status."
     },
     "/followups/{followupId}": {
       "schema": { "$ref": "#/entities/Followup" },
@@ -949,6 +1044,14 @@
         "properties": {
           "channelId": { "type": "string", "minLength": 32, "maxLength": 128 },
           "messages": { "type": "array" },
+          "ownershipMode": { "type": "string", "enum": ["AI", "HUMAN"] },
+          "handoffStatus": { "type": "string", "maxLength": 80 },
+          "conversationId": { "type": "string", "maxLength": 128 },
+          "sessionId": { "type": "string", "maxLength": 128 },
+          "handoffCycleId": { "type": "string", "maxLength": 128 },
+          "escalationCount": { "type": "integer" },
+          "escalationEmailStatus": { "type": "string", "enum": ["none", "pending", "sent", "failed", "unconfigured", "no_recipients"] },
+          "assignedSupportName": { "type": "string", "maxLength": 120 },
           "updatedAt": { "type": "string", "format": "date-time" }
         },
         "required": ["channelId", "messages", "updatedAt"]

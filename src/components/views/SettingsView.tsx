@@ -1,12 +1,19 @@
-import { useState } from 'react';
-import { KeyRound, Loader2, Plus, Trash2, Save } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, KeyRound, Loader2, Mail, Plus, Save, Trash2, X } from 'lucide-react';
 import { TIMEZONE_OPTIONS } from '../../data/defaultConfig';
+import { syncEscalationRecipientsToServer } from '../../lib/api';
 import {
   saveBusinessSettings,
   savePublicSettings,
   updateTeamMemberRole,
 } from '../../lib/dataService';
-import { mapAuthError, sendPasswordReset } from '../../lib/firebase';
+import {
+  getEffectiveEscalationEmails,
+  isValidEscalationEmail,
+  MAX_ESCALATION_RECIPIENTS,
+  normalizeEscalationEmails,
+} from '../../lib/escalationRecipients';
+import { auth, mapAuthError, sendPasswordReset } from '../../lib/firebase';
 import { generateId } from '../../lib/formatters';
 import { StatusLabel } from '../StatusLabel';
 import type {
@@ -48,12 +55,119 @@ export function SettingsView({
 }: Props) {
   const [tab, setTab] = useState<SettingsTab>('profile');
   const [pub, setPub] = useState<PublicSettings>(publicSettings);
-  const [biz, setBiz] = useState<BusinessSettings>(businessSettings);
+  const [biz, setBiz] = useState<BusinessSettings>(() => {
+    const migrated = getEffectiveEscalationEmails(businessSettings);
+    return {
+      ...businessSettings,
+      escalationEmail: migrated[0] || businessSettings.escalationEmail || '',
+      escalationEmails: migrated,
+    };
+  });
+  const [newRecipientEmail, setNewRecipientEmail] = useState('');
+  const [recipientError, setRecipientError] = useState('');
+  const [savingRecipients, setSavingRecipients] = useState(false);
   const [locationsText, setLocationsText] = useState(publicSettings.locations.join(', '));
   const [saving, setSaving] = useState(false);
   const [sendingResetUid, setSendingResetUid] = useState('');
 
   const isAdmin = userRole === 'admin';
+  const configuredRecipients = getEffectiveEscalationEmails(biz);
+
+  useEffect(() => {
+    const migrated = getEffectiveEscalationEmails(businessSettings);
+    setBiz({
+      ...businessSettings,
+      escalationEmail: migrated[0] || businessSettings.escalationEmail || '',
+      escalationEmails: migrated,
+    });
+  }, [businessSettings]);
+
+  function handleAddRecipient() {
+    if (!isAdmin) return;
+    const raw = newRecipientEmail.trim();
+    if (!raw) {
+      setRecipientError('Enter an email address to add.');
+      return;
+    }
+    const clean = raw.toLowerCase();
+    if (!isValidEscalationEmail(clean)) {
+      setRecipientError('Please enter a valid email address (e.g. support@clinic.com).');
+      return;
+    }
+    if (configuredRecipients.some((e) => e.toLowerCase() === clean)) {
+      setRecipientError('This email address is already in the escalation recipient list.');
+      return;
+    }
+    if (configuredRecipients.length >= MAX_ESCALATION_RECIPIENTS) {
+      setRecipientError(`Maximum of ${MAX_ESCALATION_RECIPIENTS} recipients allowed.`);
+      return;
+    }
+    const next = [...configuredRecipients, clean];
+    setBiz((prev) => ({
+      ...prev,
+      escalationEmail: next[0] || '',
+      escalationEmails: next,
+    }));
+    setNewRecipientEmail('');
+    setRecipientError('');
+  }
+
+  function handleRemoveRecipient(emailToRemove: string) {
+    if (!isAdmin) return;
+    const next = configuredRecipients.filter(
+      (e) => e.toLowerCase() !== emailToRemove.toLowerCase(),
+    );
+    setBiz((prev) => ({
+      ...prev,
+      escalationEmail: next[0] || '',
+      escalationEmails: next,
+    }));
+    setRecipientError('');
+  }
+
+  async function syncRecipientsWithBackend(nextBiz: BusinessSettings) {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+    const token = await currentUser.getIdToken();
+    const { emails } = normalizeEscalationEmails(nextBiz);
+    await syncEscalationRecipientsToServer(
+      { escalationEmail: emails[0] || '', escalationEmails: emails },
+      token,
+    ).catch((err) => {
+      console.warn('Server recipient cache sync skipped:', err);
+    });
+  }
+
+  async function handleSaveRecipientsOnly() {
+    if (!isAdmin) {
+      onToast('error', 'Admin access required', 'Only administrators can update escalation emails.');
+      return;
+    }
+    setSavingRecipients(true);
+    try {
+      const { emails } = normalizeEscalationEmails(biz);
+      const nextBiz: BusinessSettings = {
+        ...biz,
+        escalationEmail: emails[0] || '',
+        escalationEmails: emails,
+      };
+      await saveBusinessSettings(nextBiz);
+      await syncRecipientsWithBackend(nextBiz);
+      setBiz(nextBiz);
+      onToast(
+        'success',
+        'Escalation recipients saved',
+        emails.length > 0
+          ? `${emails.length} recipient${emails.length === 1 ? '' : 's'} configured for human support alerts.`
+          : 'Recipient list cleared. No escalation alert emails will be sent until you add one.',
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast('error', 'Unable to save recipients', err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingRecipients(false);
+    }
+  }
 
   async function handleSaveAll() {
     if (!isAdmin) {
@@ -62,6 +176,12 @@ export function SettingsView({
     }
     setSaving(true);
     try {
+      const { emails } = normalizeEscalationEmails(biz);
+      const nextBiz: BusinessSettings = {
+        ...biz,
+        escalationEmail: emails[0] || '',
+        escalationEmails: emails,
+      };
       const nextPub: PublicSettings = {
         ...pub,
         locations: locationsText
@@ -70,7 +190,9 @@ export function SettingsView({
           .filter(Boolean)
           .slice(0, 10),
       };
-      await Promise.all([savePublicSettings(nextPub), saveBusinessSettings(biz)]);
+      await Promise.all([savePublicSettings(nextPub), saveBusinessSettings(nextBiz)]);
+      await syncRecipientsWithBackend(nextBiz);
+      setBiz(nextBiz);
       onToast('success', 'Settings saved to Firestore');
       await onRefresh();
     } catch (err) {
@@ -226,28 +348,123 @@ export function SettingsView({
                 />
               </div>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Human Escalation Email
-              </label>
-              <input
-                type="email"
-                value={biz.escalationEmail}
-                onChange={(e) => setBiz({ ...biz, escalationEmail: e.target.value })}
-                placeholder="support@yourbusiness.com"
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
+            <div className="border-t border-slate-200 pt-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Human Support &amp; Escalation
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Every recipient below receives an escalation email when a customer requests human support.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!isAdmin || savingRecipients}
+                  onClick={() => void handleSaveRecipientsOnly()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-xs font-medium rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {savingRecipients ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  Save Changes
+                </button>
+              </div>
+
+              {configuredRecipients.length === 0 ? (
+                <div className="flex items-start gap-2 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>
+                    No escalation email recipients are configured. Human support handoffs will still pause the AI assistant, but no email notifications can be delivered until you add at least one valid email.
+                  </span>
+                </div>
+              ) : (
+                <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+                  {configuredRecipients.map((email) => (
+                    <div
+                      key={email}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Mail className="w-4 h-4 text-slate-400 shrink-0" />
+                        <span className="text-slate-800 truncate">{email}</span>
+                      </div>
+                      {isAdmin ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveRecipient(email)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md cursor-pointer shrink-0"
+                          aria-label={`Remove ${email}`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Remove
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {isAdmin ? (
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Add Escalation Recipient Email
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="email"
+                      value={newRecipientEmail}
+                      onChange={(e) => {
+                        setNewRecipientEmail(e.target.value);
+                        if (recipientError) setRecipientError('');
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddRecipient();
+                        }
+                      }}
+                      placeholder="support@yourbusiness.com"
+                      className="flex-1 px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddRecipient}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border border-slate-300 text-slate-800 text-xs font-medium rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Email
+                    </button>
+                  </div>
+                  {recipientError ? (
+                    <p className="text-xs text-red-600">{recipientError}</p>
+                  ) : (
+                    <p className="text-[11px] text-slate-500">
+                      Up to {MAX_ESCALATION_RECIPIENTS} recipients. Duplicate emails are ignored automatically. Click Save Changes or Save Settings to persist.
+                    </p>
+                  )}
+                </div>
+              ) : null}
             </div>
+
             <div className="border-t border-slate-200 pt-4 space-y-2 text-xs text-slate-600">
               <p className="font-semibold text-slate-900">Enforced AI Safety Guardrails</p>
               <p>• Never invents prices outside Services &amp; Pricing.</p>
               <p>• Never invents real-time calendar availability.</p>
               <p>• Never confirms appointments without a successful calendar booking event.</p>
-              <p>• Escalates uncertain, billing, or complex inquiries to human staff.</p>
+              <p>• Escalates uncertain, billing, or complex inquiries to human staff and pauses AI until returned.</p>
               <p className="pt-2">
                 Server Gemini Connection:{' '}
                 <StatusLabel
                   status={integrationStatus?.geminiConfigured ? 'Connected' : 'Pending'}
+                />
+              </p>
+              <p>
+                Escalation Email Webhook:{' '}
+                <StatusLabel
+                  status={integrationStatus?.n8nEscalationEmailConfigured ? 'Connected' : 'Pending'}
                 />
               </p>
             </div>

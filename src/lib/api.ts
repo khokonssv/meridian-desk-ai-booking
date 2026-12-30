@@ -3,9 +3,11 @@ import type {
   AppointmentCancelResponse,
   AppointmentRescheduleResponse,
   AvailabilityResponse,
+  EscalationEmailStatus,
   FollowupQueueResponse,
   FollowupStopResponse,
   IntegrationStatus,
+  OwnershipMode,
   N8nAutomationLogsResponse,
   N8nExecutionDetailResponse,
   N8nLeadIntakeResponse,
@@ -341,6 +343,23 @@ export interface AiChatCustomerInfo {
   timezone: string;
 }
 
+export interface EscalationEmailDispatchSummary {
+  eventId: string;
+  conversationId: string;
+  handoffCycleId: string;
+  recipients: string[];
+  recipientSource: 'admin_sync' | 'firestore' | 'env' | 'none';
+  configured: boolean;
+  emailSent: boolean;
+  emailStatus: EscalationEmailStatus;
+  httpStatus: number;
+  executionId: string;
+  createdAt: string;
+  sentAt: string;
+  error: string;
+  duplicateSuppressed: boolean;
+}
+
 export interface AiChatResponse {
   ok: boolean;
   success: boolean;
@@ -364,10 +383,20 @@ export interface AiChatResponse {
   escalatedReason: string;
   suggestedFollowUp: string;
   errorDetails?: string;
+  ownershipMode?: OwnershipMode;
+  aiSuppressed?: boolean;
+  handoffTriggered?: boolean;
+  handoffCycleId?: string;
+  escalationCount?: number;
+  handoffStatus?: string;
+  escalationEmail?: EscalationEmailDispatchSummary | null;
 }
 
 export interface AiAgentChatRequest {
   sessionId: string;
+  conversationId?: string;
+  replyChannelId?: string;
+  ownershipMode?: OwnershipMode;
   leadId: string;
   message: string;
   customer: {
@@ -391,6 +420,9 @@ export async function sendAiAgentMessage(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       sessionId: payload.sessionId,
+      ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
+      ...(payload.replyChannelId ? { replyChannelId: payload.replyChannelId } : {}),
+      ...(payload.ownershipMode ? { ownershipMode: payload.ownershipMode } : {}),
       leadId: payload.leadId,
       message: payload.message,
       customer: payload.customer,
@@ -425,6 +457,9 @@ export async function sendAiChatMessage(
   knowledgeBase: PublicSettings,
   options?: {
     sessionId?: string;
+    conversationId?: string;
+    replyChannelId?: string;
+    ownershipMode?: OwnershipMode;
     leadId?: string;
     customer?: { fullName: string; email: string; phone: string; service: string };
     timezone?: string;
@@ -436,6 +471,9 @@ export async function sendAiChatMessage(
   const history = trimmed.slice(0, -1);
   return sendAiAgentMessage({
     sessionId: options?.sessionId || `sess_staff_${Date.now()}`,
+    conversationId: options?.conversationId,
+    replyChannelId: options?.replyChannelId,
+    ownershipMode: options?.ownershipMode,
     leadId: options?.leadId || '',
     message: latest,
     customer: options?.customer || {
@@ -750,5 +788,194 @@ export async function fetchAdminExecutionDetail(
     error:
       data.error ||
       (!response.ok ? `Failed to load execution details (HTTP ${response.status}).` : undefined),
+  };
+}
+
+// ---------- Human Support Handoff & Escalation API ----------
+
+export interface HandoffEscalateResponse {
+  ok: boolean;
+  ownershipMode: OwnershipMode;
+  handoffCycleId: string;
+  escalationCount: number;
+  handoffTriggered: boolean;
+  duplicateEscalationSuppressed: boolean;
+  reply: string;
+  escalationEmail: EscalationEmailDispatchSummary | null;
+  error?: string;
+}
+
+export async function escalateConversationViaApi(
+  payload: {
+    conversationId: string;
+    sessionId: string;
+    replyChannelId?: string;
+    clinicName: string;
+    customerName: string;
+    customerEmail: string;
+    customerPhone?: string;
+    latestMessage: string;
+    reason?: string;
+    conversationHistory: Array<{ role: 'customer' | 'assistant' | 'staff'; text: string; timestamp?: string }>;
+  },
+  idToken?: string,
+): Promise<HandoffEscalateResponse> {
+  const response = await fetch('/api/handoff/escalate', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json().catch(() => ({}))) as HandoffEscalateResponse;
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || 'Unable to escalate conversation to human support.');
+  }
+  return data;
+}
+
+export async function notifyStaffHandoffReply(
+  payload: {
+    conversationId: string;
+    sessionId: string;
+    replyChannelId?: string;
+    message: string;
+  },
+  idToken: string,
+): Promise<{
+  ok: boolean;
+  ownershipMode: OwnershipMode;
+  handoffCycleId: string;
+  assignedSupportUserId: string;
+  assignedSupportEmail: string;
+  timestamp: string;
+}> {
+  const response = await fetch('/api/handoff/reply', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    ownershipMode: OwnershipMode;
+    handoffCycleId: string;
+    assignedSupportUserId: string;
+    assignedSupportEmail: string;
+    timestamp: string;
+  };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || 'Unable to record staff reply on the server.');
+  }
+  return { ...data, ok: true };
+}
+
+export async function returnConversationToAiViaApi(
+  payload: {
+    conversationId: string;
+    sessionId: string;
+    replyChannelId?: string;
+  },
+  idToken: string,
+): Promise<{
+  ok: boolean;
+  ownershipMode: OwnershipMode;
+  escalationCount: number;
+  handoffStatus: string;
+  returnedAt: string;
+  returnedBy: string;
+}> {
+  const response = await fetch('/api/handoff/return-to-ai', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    ownershipMode: OwnershipMode;
+    escalationCount: number;
+    handoffStatus: string;
+    returnedAt: string;
+    returnedBy: string;
+  };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || 'Unable to return conversation to AI Assistant.');
+  }
+  return { ...data, ok: true };
+}
+
+export async function fetchServerEscalationRecipients(
+  idToken: string,
+): Promise<{
+  ok: boolean;
+  recipients: string[];
+  source: string;
+  webhookConfigured: boolean;
+}> {
+  const response = await fetch('/api/handoff/recipients', {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+  const data = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    recipients?: string[];
+    source?: string;
+    webhookConfigured?: boolean;
+    error?: string;
+  };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || 'Unable to load escalation recipients.');
+  }
+  return {
+    ok: true,
+    recipients: Array.isArray(data.recipients) ? data.recipients : [],
+    source: data.source || 'none',
+    webhookConfigured: Boolean(data.webhookConfigured),
+  };
+}
+
+export async function syncEscalationRecipientsToServer(
+  payload: { escalationEmail?: string; escalationEmails: string[] },
+  idToken: string,
+): Promise<{
+  ok: boolean;
+  recipients: string[];
+  escalationEmail: string;
+  updatedAt: string;
+}> {
+  const response = await fetch('/api/handoff/recipients', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    recipients?: string[];
+    escalationEmail?: string;
+    updatedAt?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.ok) {
+    throw new Error(data.error || 'Unable to sync escalation recipients to server.');
+  }
+  return {
+    ok: true,
+    recipients: Array.isArray(data.recipients) ? data.recipients : [],
+    escalationEmail: data.escalationEmail || '',
+    updatedAt: data.updatedAt || new Date().toISOString(),
   };
 }

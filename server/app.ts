@@ -72,6 +72,19 @@ import {
   verifyVerifiedAdminRequest,
   verifyVerifiedStaffOrAdminRequest,
 } from './services/firebaseAuthVerify.ts';
+import {
+  getEscalationEmailWebhookUrl,
+  handoffEscalateSchema,
+  handoffRecipientsSchema,
+  handoffReplySchema,
+  handoffReturnToAiSchema,
+  initiateHumanHandoff,
+  markConversationReturnedToAi,
+  markStaffAssignedToConversation,
+  normalizeEscalationRecipients,
+  resolveServerEscalationRecipients,
+  setConfiguredEscalationRecipients,
+} from './services/handoffService.ts';
 
 function timingSafeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -123,6 +136,8 @@ app.get('/api/integrations/status', (_req: Request, res: Response) => {
     n8nFollowupStopUrl: getFollowupStopUrl(),
     n8nDoctorOnboardingConfigured: true,
     n8nDoctorOnboardingUrl: getDoctorOnboardingUrl('production'),
+    n8nEscalationEmailConfigured: Boolean(getEscalationEmailWebhookUrl()),
+    n8nEscalationEmailUrl: getEscalationEmailWebhookUrl(),
     n8nProposalListConfigured: isProposalListConfigured(),
     n8nProposalDecisionConfigured: isProposalDecisionConfigured(),
     n8nProposalApiTokenConfigured: isProposalApiTokenConfigured(),
@@ -723,6 +738,194 @@ app.post('/api/n8n/events', (req: Request, res: Response) => {
   }
 
   res.json({ ok: true, recorded: true });
+});
+
+// I. Human Support Handoff & Escalation System
+app.post('/api/handoff/escalate', async (req: Request, res: Response) => {
+  const parsed = handoffEscalateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      error: 'Invalid escalation payload.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  // Only pass Bearer token when caller is a verified staff/admin user so the server can read
+  // private `settings/business` recipients without elevated IAM credentials.
+  let staffIdToken: string | undefined;
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
+  if (bearerMatch?.[1]) {
+    const authCheck = await verifyVerifiedStaffOrAdminRequest(req, 'escalate conversations');
+    if (authCheck.ok) {
+      staffIdToken = bearerMatch[1].trim();
+    }
+  }
+
+  const out = await initiateHumanHandoff({
+    sessionId: parsed.data.sessionId,
+    conversationId: parsed.data.conversationId,
+    replyChannelId: parsed.data.replyChannelId,
+    clinicName: parsed.data.clinicName,
+    customerName: parsed.data.customerName,
+    customerEmail: parsed.data.customerEmail,
+    customerPhone: parsed.data.customerPhone,
+    latestMessage: parsed.data.latestMessage,
+    conversationHistory: parsed.data.conversationHistory,
+    reason: parsed.data.reason,
+    staffIdToken,
+  });
+
+  res.status(200).json({
+    ok: true,
+    ownershipMode: out.ownershipMode,
+    handoffCycleId: out.handoffCycleId,
+    escalationCount: out.escalationCount,
+    handoffTriggered: out.handoffTriggered,
+    duplicateEscalationSuppressed: out.duplicateEscalationSuppressed,
+    reply: out.reply,
+    escalationEmail: out.emailDispatch,
+  });
+});
+
+app.post('/api/handoff/reply', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedStaffOrAdminRequest(
+    req,
+    'reply to human support conversations',
+  );
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({ ok: false, error: authResult.error });
+    return;
+  }
+
+  const parsed = handoffReplySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      error: 'Invalid staff reply payload.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const state = markStaffAssignedToConversation({
+    sessionId: parsed.data.sessionId,
+    conversationId: parsed.data.conversationId,
+    replyChannelId: parsed.data.replyChannelId,
+    staffUserId: authResult.uid,
+  });
+
+  res.status(200).json({
+    ok: true,
+    ownershipMode: state.ownershipMode,
+    handoffCycleId: state.handoffCycleId,
+    assignedSupportUserId: authResult.uid,
+    assignedSupportEmail: authResult.email,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.post('/api/handoff/return-to-ai', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedStaffOrAdminRequest(
+    req,
+    'return conversations to the AI assistant',
+  );
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({ ok: false, error: authResult.error });
+    return;
+  }
+
+  const parsed = handoffReturnToAiSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      error: 'Invalid return-to-AI payload.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const state = markConversationReturnedToAi({
+    sessionId: parsed.data.sessionId,
+    conversationId: parsed.data.conversationId,
+    replyChannelId: parsed.data.replyChannelId,
+  });
+
+  res.status(200).json({
+    ok: true,
+    ownershipMode: state.ownershipMode,
+    escalationCount: state.escalationCount,
+    handoffStatus: 'AI assistant active',
+    returnedAt: new Date().toISOString(),
+    returnedBy: authResult.uid,
+  });
+});
+
+app.get('/api/handoff/recipients', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedStaffOrAdminRequest(
+    req,
+    'view human escalation recipients',
+  );
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({ ok: false, error: authResult.error });
+    return;
+  }
+
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
+  const resolved = await resolveServerEscalationRecipients(bearerMatch?.[1]?.trim());
+
+  res.status(200).json({
+    ok: true,
+    recipients: resolved.emails,
+    source: resolved.source,
+    webhookConfigured: Boolean(getEscalationEmailWebhookUrl()),
+  });
+});
+
+app.put('/api/handoff/recipients', async (req: Request, res: Response) => {
+  const authResult = await verifyVerifiedAdminRequest(
+    req,
+    'update human escalation email recipients',
+  );
+  if (!authResult.ok) {
+    res.status(authResult.statusCode).json({ ok: false, error: authResult.error });
+    return;
+  }
+
+  const parsed = handoffRecipientsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      ok: false,
+      error: 'Invalid escalation recipients payload.',
+      details: parsed.error.flatten().fieldErrors,
+    });
+    return;
+  }
+
+  const { emails, invalid } = normalizeEscalationRecipients({
+    escalationEmail: parsed.data.escalationEmail,
+    escalationEmails: parsed.data.escalationEmails,
+  });
+
+  if (invalid.length > 0) {
+    res.status(400).json({
+      ok: false,
+      error: `Invalid email address(es): ${invalid.join(', ')}`,
+      invalid,
+    });
+    return;
+  }
+
+  const saved = setConfiguredEscalationRecipients(emails);
+  res.status(200).json({
+    ok: true,
+    recipients: saved,
+    escalationEmail: saved[0] || '',
+    updatedAt: new Date().toISOString(),
+  });
 });
 
 export default app;
