@@ -68,6 +68,7 @@ import { AuthGate } from './components/AuthGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExportFeaturesDocButton } from './components/ExportFeaturesDocButton';
 import { ToastContainer, type ToastItem } from './components/Toast';
+import { PublicAiAssistant } from './components/PublicAiAssistant';
 import { PublicBookingPage } from './pages/PublicBookingPage';
 import { HomePage } from './pages/clinic/HomePage';
 import { AboutPage } from './pages/clinic/AboutPage';
@@ -947,6 +948,23 @@ function AppShell() {
             <LegalPage type="terms" clinicName={clinicName} onNavigate={navigateRoute} />
           ) : null}
         </ClinicLayout>
+        <PublicAiAssistant
+          publicSettings={publicSettings}
+          leadId=""
+          customerName=""
+          customerEmail=""
+          customerPhone=""
+          selectedService={publicSettings.services?.[0]?.name || ''}
+          preferredDate=""
+          preferredTime=""
+          timezone={publicSettings.defaultTimezone || 'America/New_York'}
+          followupConsent={false}
+          bookingConfirmed={false}
+          calendarEventId=""
+          calendarEventUrl=""
+          onSyncFromAssistant={() => {}}
+          onSelectBookingIntent={() => navigateRoute('/book-appointment')}
+        />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
     );

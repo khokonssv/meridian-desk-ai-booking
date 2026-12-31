@@ -1004,16 +1004,18 @@ export function PublicAiAssistant({
       sessionState.nextAction.toLowerCase().includes('consent') ||
       sessionState.nextAction.toLowerCase().includes('followup'));
 
+  const assistantLabel = (publicSettings.assistantName || '').trim() || 'Meridian Assistant';
+
   return (
     <>
       {!open ? (
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2.5 px-4 py-3 bg-slate-900 text-white text-sm font-medium rounded-xl hover:bg-slate-800 transition-colors shadow-sm cursor-pointer"
+          className="fixed bottom-5 right-5 z-50 inline-flex items-center gap-2.5 px-4 py-3 bg-slate-900 text-white text-sm font-medium rounded-xl hover:bg-slate-800 transition-colors shadow-sm cursor-pointer"
         >
           <MessageSquare className="w-4 h-4" />
-          <span>Ask {publicSettings.assistantName}</span>
+          <span>Ask {assistantLabel}</span>
           {unreadStaffCount > 0 ? (
             <span className="ml-0.5 inline-flex items-center justify-center min-w-5 h-5 px-1.5 text-[11px] font-semibold bg-emerald-500 text-white rounded-full">
               {unreadStaffCount}
@@ -1021,11 +1023,11 @@ export function PublicAiAssistant({
           ) : null}
         </button>
       ) : (
-        <aside className="fixed bottom-5 right-5 z-40 w-[calc(100vw-2.5rem)] max-w-sm bg-white border border-slate-200 rounded-xl shadow-lg flex flex-col max-h-[580px]">
+        <aside className="fixed bottom-5 right-5 z-50 w-[calc(100vw-2.5rem)] max-w-sm bg-white border border-slate-200 rounded-xl shadow-lg flex flex-col max-h-[580px]">
           <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
             <div className="min-w-0">
               <h3 className="text-sm font-semibold text-slate-900 truncate">
-                {publicSettings.assistantName}
+                {assistantLabel}
               </h3>
               <p className="text-xs text-slate-500 truncate">
                 {sessionState.ownershipMode === 'HUMAN'
